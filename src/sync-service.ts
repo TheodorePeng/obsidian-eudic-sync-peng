@@ -29,7 +29,9 @@ import type {
   SyncWordResult,
   WordNoteContext,
 } from "./types";
-import { EMPTY_WORD_BODY_SYNC_ERROR, prepareSyncBodyMarkdown } from "./word-body";
+import { EMPTY_WORD_BODY_SYNC_ERROR } from "./word-body";
+import { prepareWordOutputMarkdown } from "./word-output";
+import { renderedReferencesAreCurrent, type RenderedReferenceDependency } from "./reference-embed-expander";
 import { getWordSyncSignature } from "./word-sync-signature";
 import type { WordSyncFrontmatterPatchData } from "./word-sync-frontmatter-patch";
 
@@ -53,6 +55,8 @@ export interface PreparedWordSync {
   language: string;
   wordLinkId: string;
   localContentSignature: string;
+  dependencies: RenderedReferenceDependency[];
+  includeMorphology: boolean;
   finalNoteHtml: string;
   currentHash: string;
   storedAliasHash: string | null;
@@ -156,7 +160,7 @@ export class SyncService {
     });
   }
 
-  invalidateSemanticBlockReferenceCache(referencePaths?: Iterable<string>): void {
+  invalidateSemanticBlockReferenceCache(referencePaths?: Iterable<string>, preserveWordCache?: ReadonlySet<string>): void {
     this.semanticBlockAutomation.invalidateReferenceLinkTargets(referencePaths);
     const referenceIndex = this.options.referenceIndex;
     if (!referencePaths || !referenceIndex) {
@@ -166,9 +170,26 @@ export class SyncService {
 
     for (const referencePath of referencePaths) {
       for (const wordPath of referenceIndex.findWordsReferencing(referencePath)) {
-        this.renderCache.invalidateWord(wordPath);
+        if (!preserveWordCache?.has(wordPath)) {
+          this.renderCache.invalidateWord(wordPath);
+        }
       }
     }
+  }
+
+  async invalidateChangedReferenceBlocks(path: string): Promise<{ changed: string[]; unchanged: string[] }> {
+    const changed: string[] = [];
+    const unchanged: string[] = [];
+    for (const entry of this.renderCache.getEntriesReferencing(path)) {
+      const dependencies = entry.dependencies.filter((dependency) => dependency.path === path);
+      if (await renderedReferencesAreCurrent(this.options.app, this.options.pathScope, dependencies)) {
+        unchanged.push(entry.key.wordPath);
+      } else {
+        this.renderCache.invalidateWord(entry.key.wordPath);
+        changed.push(entry.key.wordPath);
+      }
+    }
+    return { changed, unchanged };
   }
 
   invalidateWordRenderCache(path: string): void {
@@ -250,7 +271,7 @@ export class SyncService {
     const settings = this.options.getSettings();
     const rawMarkdown = await this.options.app.vault.cachedRead(file);
     const localContentSignature = getWordSyncSignature(rawMarkdown);
-    const { finalNoteHtml } = await this.renderFinalWordNoteHtml(file, context, wordLinkId, settings, rawMarkdown);
+    const { finalNoteHtml, dependencies } = await this.renderFinalWordNoteHtml(file, context, wordLinkId, settings, rawMarkdown);
     const currentHash = await sha256Hex(finalNoteHtml);
 
     return {
@@ -259,6 +280,8 @@ export class SyncService {
       language: context.lang,
       wordLinkId,
       localContentSignature,
+      dependencies,
+      includeMorphology: settings.includeMorphologyInEudicNotes,
       finalNoteHtml,
       currentHash,
       storedAliasHash,
@@ -268,9 +291,18 @@ export class SyncService {
   }
 
   async commitPreparedWordSync(prepared: PreparedWordSync): Promise<SyncWordResult> {
+    if (!await renderedReferencesAreCurrent(this.options.app, this.options.pathScope, prepared.dependencies)) {
+      throw new Error(`Reference content changed during sync preparation; retry ${prepared.file.path}.`);
+    }
     const latestMarkdown = await this.options.app.vault.cachedRead(prepared.file);
     if (getWordSyncSignature(latestMarkdown) !== prepared.localContentSignature) {
       throw new Error(`Word note changed during sync preparation; upload skipped for ${prepared.file.path}.`);
+    }
+
+    const settings = this.options.getSettings();
+    if (settings.includeMorphologyInEudicNotes !== prepared.includeMorphology &&
+        prepareWordOutputMarkdown(latestMarkdown, true) !== prepareWordOutputMarkdown(latestMarkdown, false)) {
+      throw new Error(`Morphology output setting changed during sync preparation; retry ${prepared.file.path}.`);
     }
 
     let uploaded = false;
@@ -558,9 +590,16 @@ export class SyncService {
     wordLinkId: string,
     settings: EudicSyncSettings,
     rawMarkdown?: string,
-  ): Promise<{ finalNoteHtml: string }> {
+  ): Promise<{ finalNoteHtml: string; dependencies: RenderedReferenceDependency[] }> {
     const sourceMarkdown = rawMarkdown ?? await this.options.app.vault.cachedRead(file);
-    const wordSignature = getWordSyncSignature(sourceMarkdown);
+    const normalizedMarkdown = normalizeEudicBlockKindsFromBody(sourceMarkdown, settings.semanticBlockKindPresets);
+    const syncBodyMarkdown = prepareWordOutputMarkdown(normalizedMarkdown.markdown, settings.includeMorphologyInEudicNotes);
+    if (!syncBodyMarkdown) {
+      throw new Error(EMPTY_WORD_BODY_SYNC_ERROR);
+    }
+
+    const wordMetadata = getWordSyncSignature(sourceMarkdown).split("\n---body---\n", 1)[0];
+    const wordSignature = [wordMetadata, context.word, context.lang, wordLinkId, syncBodyMarkdown].join("\u0000");
     const cacheKey = {
       wordPath: file.path,
       wordSignature,
@@ -569,21 +608,14 @@ export class SyncService {
       semanticSettingsSignature: getSemanticSettingsSignature(settings),
       referenceDependencySignature: this.getReferenceDependencySignature(file),
     };
-    const cachedFinalNoteHtml = this.renderCache.get(cacheKey);
-    if (cachedFinalNoteHtml !== null) {
-      return { finalNoteHtml: cachedFinalNoteHtml };
-    }
-
-    const normalizedMarkdown = normalizeEudicBlockKindsFromBody(sourceMarkdown, settings.semanticBlockKindPresets);
-
-    const syncBodyMarkdown = prepareSyncBodyMarkdown(normalizedMarkdown.markdown);
-    if (!syncBodyMarkdown) {
-      throw new Error(EMPTY_WORD_BODY_SYNC_ERROR);
+    const cached = this.renderCache.getEntry(cacheKey);
+    if (cached && await renderedReferencesAreCurrent(this.options.app, this.options.pathScope, cached.dependencies)) {
+      return cached;
     }
 
     const rendered = await this.renderer.renderMarkdown(syncBodyMarkdown, file.path, (sourcePath, embeddedFromPath) =>
       this.getSemanticBlockTransformOptionsForSourcePath(sourcePath, embeddedFromPath, file, context.word, wordLinkId),
-    );
+    true);
     const linkResolver = {
       app: this.options.app,
       pathScope: this.options.pathScope,
@@ -601,8 +633,9 @@ export class SyncService {
       buildEudicProtocolUrl(this.options.app, "word", wordLinkId, context.word),
       linkResolver,
     );
-    this.renderCache.set(cacheKey, finalNoteHtml);
-    return { finalNoteHtml };
+    const dependencies = rendered.dependencies ?? [];
+    this.renderCache.set(cacheKey, finalNoteHtml, dependencies);
+    return { finalNoteHtml, dependencies };
   }
 
   private async isWordContentSynced(file: TFile): Promise<boolean> {

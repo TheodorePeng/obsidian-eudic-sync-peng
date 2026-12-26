@@ -6,6 +6,7 @@ import {
   toStoredReferenceRefs,
 } from "./reference-links";
 import { createEudicLinkId, readEudicLinkId } from "./eudic-link";
+import { ensureReferenceProperties, needsReferenceTypeBackfill } from "./reference-properties";
 import {
   getFrontmatter,
   isWordSyncDisabledFrontmatter,
@@ -631,14 +632,18 @@ export class ReferenceGraphService {
       this.ensureWordReferencesInclude(wordFile.path, referenceFile.path);
     }
 
-    if (!usageNeedsRewrite(frontmatter, referenceId, referencedBy)) {
+    const usageChanged = usageNeedsRewrite(frontmatter, referenceId, referencedBy);
+    if (!usageChanged && !needsReferenceTypeBackfill(frontmatter)) {
       return false;
     }
 
     const nextReferencedByPaths = referencedBy.map((file) => file.path);
     const referencedByLinks = referencedBy.map((file) => buildWikiLink(file));
     await this.options.writeFrontmatter(referenceFile, (nextFrontmatter) => {
-      nextFrontmatter[FRONTMATTER_KEYS.eudicLinkId] = referenceId;
+      ensureReferenceProperties(nextFrontmatter, referenceId);
+      if (!usageChanged) {
+        return;
+      }
       nextFrontmatter[FRONTMATTER_KEYS.refCount] = referencedBy.length;
       nextFrontmatter[FRONTMATTER_KEYS.referencedBy] = nextReferencedByPaths;
       nextFrontmatter[FRONTMATTER_KEYS.referencedByLinks] = referencedByLinks;

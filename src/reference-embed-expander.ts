@@ -1,4 +1,7 @@
-import type { App, TFile } from "obsidian";
+import type { App } from "obsidian";
+import { getReferenceType } from "./reference-properties";
+import { MORPHOLOGY_BLOCK_KIND } from "./constants";
+import { isClosingEudicBlockFenceLine, parseEudicBlockFenceLine } from "./eudic-block";
 import { annotateAuthoredBlankLines } from "./authored-blank-lines";
 import type { PathScope } from "./path-scope";
 import { resolveManagedReferencePath } from "./reference-links";
@@ -16,6 +19,21 @@ export interface ExpandedReferenceMarkdownSegment {
   markdown: string;
   sourcePath: string;
   embeddedFromPath?: string;
+}
+
+export interface RenderedReferenceDependency {
+  sourcePath: string;
+  target: string;
+  path: string | null;
+  markdown: string | null;
+  structured: boolean;
+}
+
+export interface ReferenceRenderContext {
+  dependencies?: RenderedReferenceDependency[];
+  forSync?: boolean;
+  insideSharedCog?: boolean;
+  files?: Map<string, Promise<string>>;
 }
 
 function normalizeMarkdown(markdown: string): string {
@@ -141,6 +159,13 @@ export function extractReferenceMarkdownByBlockId(markdown: string, blockId: str
   const body = stripYamlFrontmatter(normalizeMarkdown(markdown));
   const lines = body.split("\n");
 
+  const anchors = lines.filter((line) =>
+    isStandaloneBlockAnchorLine(line, blockId) || stripInlineBlockAnchor(line, blockId) !== null,
+  );
+  if (anchors.length !== 1) {
+    return null;
+  }
+
   for (let lineIndex = 0; lineIndex < lines.length; lineIndex += 1) {
     if (!isStandaloneBlockAnchorLine(lines[lineIndex] ?? "", blockId)) {
       continue;
@@ -176,72 +201,101 @@ export function extractReferenceMarkdownByBlockId(markdown: string, blockId: str
   return null;
 }
 
-async function readExpandedReferenceMarkdown(
+async function resolveRenderedReference(
   app: App,
   pathScope: PathScope,
-  referenceFile: TFile,
-  blockId: string | null,
-  visited: Set<string>,
-  depth: number,
-): Promise<string | null> {
-  const visitKey = `${referenceFile.path}#${blockId ?? ""}`;
-  if (visited.has(visitKey)) {
-    return null;
+  sourcePath: string,
+  rawTarget: string,
+  context: ReferenceRenderContext,
+): Promise<RenderedReferenceDependency> {
+  const { linkpath, blockId } = parseReferenceEmbedTarget(rawTarget);
+  let path = linkpath
+    ? resolveManagedReferencePath(app, pathScope, sourcePath, linkpath)
+    : blockId && pathScope.isReferencePath(sourcePath) ? sourcePath : null;
+  const allowWordBlock = !context.forSync && !!blockId && pathScope.isReferencePath(sourcePath);
+  let wordTarget = false;
+  if (linkpath && blockId && (blockId.startsWith("cog-") || (!path && allowWordBlock)) && !/[\/\\]/.test(linkpath)) {
+    const basename = linkpath.replace(/\.md$/i, "");
+    const matches = app.vault.getMarkdownFiles().filter((candidate) =>
+      candidate.basename === basename && (pathScope.isReferencePath(candidate.path)
+        || (allowWordBlock && pathScope.isWordPath(candidate.path))),
+    );
+    if (matches.length > 1) {
+      return { sourcePath, target: rawTarget, path: null, markdown: null, structured: false };
+    }
+  }
+  if (!path && linkpath && allowWordBlock) {
+    const destination = app.metadataCache.getFirstLinkpathDest(linkpath, sourcePath)
+      ?? app.vault.getFileByPath(linkpath.endsWith(".md") ? linkpath : `${linkpath}.md`);
+    if (destination?.extension === "md" && pathScope.isWordPath(destination.path)) {
+      path = destination.path;
+      wordTarget = true;
+    }
   }
 
-  const rawMarkdown = await app.vault.cachedRead(referenceFile);
-  const referenceMarkdown = blockId
+  const file = path ? app.vault.getFileByPath(path) : null;
+  if (!file) {
+    return { sourcePath, target: rawTarget, path: null, markdown: null, structured: false };
+  }
+
+  const read = context.files?.get(file.path) ?? app.vault.cachedRead(file);
+  context.files?.set(file.path, read);
+  const rawMarkdown = await read;
+  const markdown = blockId
     ? extractReferenceMarkdownByBlockId(rawMarkdown, blockId)
     : stripReferenceBlockAnchors(stripYamlFrontmatter(rawMarkdown));
-
-  if (!referenceMarkdown) {
-    return null;
-  }
-
-  const nextVisited = new Set(visited);
-  nextVisited.add(visitKey);
-  return expandManagedReferenceEmbedsInMarkdown(app, pathScope, referenceMarkdown, referenceFile.path, nextVisited, depth + 1);
+  const kind = parseEudicBlockFenceLine(markdown?.split("\n", 1)[0] ?? "")?.kind;
+  const type = pathScope.isReferencePath(file.path) ? getReferenceType(app.metadataCache.getFileCache?.(file)?.frontmatter ?? {}) : null;
+  return {
+    sourcePath,
+    target: rawTarget,
+    structured: type === "root" || type === "affix",
+    path: file.path,
+    markdown: wordTarget && kind !== MORPHOLOGY_BLOCK_KIND ? null : markdown,
+  };
 }
 
-async function readExpandedReferenceMarkdownSegments(
+export async function renderedReferencesAreCurrent(
   app: App,
   pathScope: PathScope,
-  referenceFile: TFile,
-  blockId: string | null,
-  visited: Set<string>,
-  depth: number,
-  embeddedFromPath: string,
-  authoredGapMarkerId?: string,
-): Promise<ExpandedReferenceMarkdownSegment[] | null> {
-  const visitKey = `${referenceFile.path}#${blockId ?? ""}`;
-  if (visited.has(visitKey)) {
-    return null;
+  dependencies: readonly RenderedReferenceDependency[],
+): Promise<boolean> {
+  const context: ReferenceRenderContext = { forSync: true, files: new Map() };
+  for (const dependency of dependencies) {
+    const current = await resolveRenderedReference(app, pathScope, dependency.sourcePath, dependency.target, context);
+    if (current.path !== dependency.path || current.markdown !== dependency.markdown || current.structured !== dependency.structured) {
+      return false;
+    }
   }
+  return true;
+}
 
-  const rawMarkdown = await app.vault.cachedRead(referenceFile);
-  const referenceMarkdown = blockId
-    ? extractReferenceMarkdownByBlockId(rawMarkdown, blockId)
-    : stripReferenceBlockAnchors(stripYamlFrontmatter(rawMarkdown));
-
-  if (!referenceMarkdown) {
-    return null;
+function findLiteralEmbedRanges(markdown: string): Array<{ start: number; end: number }> {
+  const ranges: Array<{ start: number; end: number }> = [];
+  let fence: { token: string; start: number; literal: boolean } | null = null;
+  let offset = 0;
+  for (const line of markdown.split("\n")) {
+    if (fence) {
+      if (isClosingEudicBlockFenceLine(line, fence.token)) {
+        if (fence.literal) ranges.push({ start: fence.start, end: offset + line.length });
+        fence = null;
+      }
+    } else {
+      const opening = line.match(/^\s*(`{3,}|~{3,})/);
+      if (opening) {
+        fence = { token: opening[1]!, start: offset, literal: !parseEudicBlockFenceLine(line) };
+      }
+    }
+    if (!fence?.literal) {
+      for (const inline of line.matchAll(/(`+)[^`]+\1/g)) {
+        const start = offset + (inline.index ?? 0);
+        ranges.push({ start, end: start + inline[0].length });
+      }
+    }
+    offset += line.length + 1;
   }
-
-  const annotatedReferenceMarkdown = authoredGapMarkerId
-    ? annotateAuthoredBlankLines(referenceMarkdown, authoredGapMarkerId)
-    : referenceMarkdown;
-  const nextVisited = new Set(visited);
-  nextVisited.add(visitKey);
-  return expandManagedReferenceEmbedsInMarkdownSegments(
-    app,
-    pathScope,
-    annotatedReferenceMarkdown,
-    referenceFile.path,
-    nextVisited,
-    depth + 1,
-    embeddedFromPath,
-    authoredGapMarkerId,
-  );
+  if (fence?.literal) ranges.push({ start: fence.start, end: markdown.length });
+  return ranges;
 }
 
 function pushSegment(segments: ExpandedReferenceMarkdownSegment[], segment: ExpandedReferenceMarkdownSegment): void {
@@ -267,21 +321,32 @@ export async function expandManagedReferenceEmbedsInMarkdownSegments(
   depth = 0,
   embeddedFromPath?: string,
   authoredGapMarkerId?: string,
+  context: ReferenceRenderContext = {},
 ): Promise<ExpandedReferenceMarkdownSegment[]> {
-  if (depth >= MAX_REFERENCE_EMBED_DEPTH || !markdown.includes("![[") || !markdown.includes("]]")) {
+  if (!markdown.includes("![[") || !markdown.includes("]]")) {
     return [{ markdown, sourcePath, embeddedFromPath }];
   }
 
   const normalizedMarkdown = normalizeMarkdown(markdown);
   const output: ExpandedReferenceMarkdownSegment[] = [];
+  const literals = findLiteralEmbedRanges(normalizedMarkdown);
   let cursor = 0;
 
   for (const match of normalizedMarkdown.matchAll(EMBED_PATTERN)) {
     const index = match.index ?? 0;
+    if (literals.some((range) => index >= range.start && index < range.end)) continue;
     const rawTarget = match[1] ?? "";
-    const parsedTarget = parseReferenceEmbedTarget(rawTarget);
-    const referencePath = resolveManagedReferencePath(app, pathScope, sourcePath, parsedTarget.linkpath);
-    const referenceFile = referencePath ? app.vault.getFileByPath(referencePath) : null;
+    const { blockId } = parseReferenceEmbedTarget(rawTarget);
+    const namedCog = blockId?.startsWith("cog-") === true;
+    const dependency = await resolveRenderedReference(app, pathScope, sourcePath, rawTarget, context);
+    context.dependencies?.push(dependency);
+    const visitKey = `${dependency.path}#${blockId ?? ""}`;
+    const targetKind = parseEudicBlockFenceLine(dependency.markdown?.split("\n", 1)[0] ?? "")?.kind;
+    const sharedCog = namedCog || (dependency.structured && !!blockId && targetKind === "Cog.");
+    const required = context.forSync && (sharedCog || context.insideSharedCog);
+    if (context.forSync && dependency.structured && dependency.path !== sourcePath && !sharedCog) {
+      throw new Error(`Embed a shared Cog. block instead of ![[${rawTarget}]] in ${sourcePath}.`);
+    }
 
     pushSegment(output, {
       markdown: normalizedMarkdown.slice(cursor, index),
@@ -290,36 +355,36 @@ export async function expandManagedReferenceEmbedsInMarkdownSegments(
     });
     cursor = index + match[0].length;
 
-    if (!referenceFile) {
-      pushSegment(output, {
-        markdown: match[0],
-        sourcePath,
-        embeddedFromPath,
-      });
+    if (!dependency.path || !dependency.markdown || visited.has(visitKey) ||
+        depth >= MAX_REFERENCE_EMBED_DEPTH || (sharedCog && targetKind !== "Cog.")) {
+      if (required) {
+        throw new Error(`Cannot expand shared Cog. reference ![[${rawTarget}]] in ${sourcePath}. Check the target file, block ID and reference cycle.`);
+      }
+      pushSegment(output, { markdown: match[0], sourcePath, embeddedFromPath });
       continue;
     }
 
-    const expandedSegments = await readExpandedReferenceMarkdownSegments(
-      app,
-      pathScope,
-      referenceFile,
-      parsedTarget.blockId,
-      visited,
-      depth,
-      sourcePath,
-      authoredGapMarkerId,
+    const nextVisited = new Set(visited);
+    nextVisited.add(visitKey);
+    const nextEmbeddedFrom = dependency.path === sourcePath ? embeddedFromPath : sourcePath;
+    const referenceMarkdown = authoredGapMarkerId
+      ? annotateAuthoredBlankLines(dependency.markdown, authoredGapMarkerId)
+      : dependency.markdown;
+    const expandedSegments = await expandManagedReferenceEmbedsInMarkdownSegments(
+      app, pathScope, referenceMarkdown, dependency.path, nextVisited, depth + 1, nextEmbeddedFrom,
+      authoredGapMarkerId, { ...context, insideSharedCog: context.insideSharedCog || sharedCog },
     );
-    if (!expandedSegments) {
-      pushSegment(output, {
-        markdown: match[0],
-        sourcePath,
-        embeddedFromPath,
-      });
-      continue;
-    }
 
-    for (const segment of expandedSegments) {
-      pushSegment(output, segment);
+    if (sharedCog) {
+      pushSegment(output, {
+        markdown: expandedSegments.map((segment) => segment.markdown).join(""),
+        sourcePath: dependency.path,
+        embeddedFromPath: nextEmbeddedFrom,
+      });
+    } else {
+      for (const segment of expandedSegments) {
+        pushSegment(output, segment);
+      }
     }
   }
 
@@ -339,47 +404,8 @@ export async function expandManagedReferenceEmbedsInMarkdown(
   visited = new Set<string>(),
   depth = 0,
 ): Promise<string> {
-  if (depth >= MAX_REFERENCE_EMBED_DEPTH || !markdown.includes("![[") || !markdown.includes("]]")) {
-    return markdown;
-  }
-
-  const normalizedMarkdown = normalizeMarkdown(markdown);
-  let output = "";
-  let cursor = 0;
-  let changed = false;
-
-  for (const match of normalizedMarkdown.matchAll(EMBED_PATTERN)) {
-    const index = match.index ?? 0;
-    const rawTarget = match[1] ?? "";
-    const parsedTarget = parseReferenceEmbedTarget(rawTarget);
-    const referencePath = resolveManagedReferencePath(app, pathScope, sourcePath, parsedTarget.linkpath);
-    const referenceFile = referencePath ? app.vault.getFileByPath(referencePath) : null;
-
-    output += normalizedMarkdown.slice(cursor, index);
-    cursor = index + match[0].length;
-
-    if (!referenceFile) {
-      output += match[0];
-      continue;
-    }
-
-    const expandedMarkdown = await readExpandedReferenceMarkdown(
-      app,
-      pathScope,
-      referenceFile,
-      parsedTarget.blockId,
-      visited,
-      depth,
-    );
-    if (!expandedMarkdown) {
-      output += match[0];
-      continue;
-    }
-
-    changed = true;
-    output += expandedMarkdown;
-  }
-
-  output += normalizedMarkdown.slice(cursor);
-  return changed ? output : markdown;
+  const segments = await expandManagedReferenceEmbedsInMarkdownSegments(
+    app, pathScope, markdown, sourcePath, visited, depth,
+  );
+  return segments.map((segment) => segment.markdown).join("");
 }

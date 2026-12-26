@@ -1,8 +1,11 @@
 import type { App, EditorPosition, MarkdownView, TAbstractFile } from "obsidian";
 import { normalizePath, TFile } from "obsidian";
+import { MORPHOLOGY_BLOCK_KIND } from "./constants";
 import { findEudicBlockAtLine, isClosingEudicBlockFenceLine, parseEudicBlockFenceLine } from "./eudic-block";
 import { buildReferenceAnchorName, buildReferenceEmbed } from "./reference-links";
 import type { PathScope } from "./path-scope";
+import { createEudicLinkId } from "./eudic-link";
+import { prependReferenceFrontmatter } from "./reference-properties";
 
 const GENERATED_REFERENCE_PREFIX = "ref";
 const GENERATED_REFERENCE_SUFFIX_ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyz";
@@ -79,11 +82,17 @@ function getFrontmatterEndLine(lines: string[]): number | null {
   return lines.length - 1;
 }
 
-function getFenceRanges(lines: string[]): Array<{ start: number; end: number }> {
-  const fenceRanges: Array<{ start: number; end: number }> = [];
+interface FenceRange {
+  start: number;
+  end: number;
+  morphology?: boolean;
+}
+
+function getFenceRanges(lines: string[]): FenceRange[] {
+  const fenceRanges: FenceRange[] = [];
   let activeGenericFenceStart: number | null = null;
   let activeGenericFenceMarker: string | null = null;
-  let activeEudicBlockFence: { openingLine: number; fenceToken: string } | null = null;
+  let activeEudicBlockFence: { openingLine: number; fenceToken: string; morphology: boolean } | null = null;
 
   for (let lineIndex = 0; lineIndex < lines.length; lineIndex += 1) {
     const currentLine = lines[lineIndex] ?? "";
@@ -100,7 +109,20 @@ function getFenceRanges(lines: string[]): Array<{ start: number; end: number }> 
 
     if (activeEudicBlockFence) {
       if (isClosingEudicBlockFenceLine(currentLine, activeEudicBlockFence.fenceToken)) {
-        fenceRanges.push({ start: lineIndex, end: lineIndex });
+        if (activeEudicBlockFence.morphology) {
+          let anchorLine = lineIndex + 1;
+          while (anchorLine < lines.length && isBlankLine(lines[anchorLine] ?? "")) {
+            anchorLine += 1;
+          }
+          const hasAnchor = /^\s*\^[A-Za-z0-9][A-Za-z0-9_-]*\s*$/.test(lines[anchorLine] ?? "");
+          fenceRanges.push({
+            start: activeEudicBlockFence.openingLine,
+            end: hasAnchor ? anchorLine : lineIndex,
+            morphology: true,
+          });
+        } else {
+          fenceRanges.push({ start: lineIndex, end: lineIndex });
+        }
         activeEudicBlockFence = null;
       }
       continue;
@@ -112,6 +134,7 @@ function getFenceRanges(lines: string[]): Array<{ start: number; end: number }> 
       activeEudicBlockFence = {
         openingLine: lineIndex,
         fenceToken: eudicBlockFence.fenceToken,
+        morphology: eudicBlockFence.kind === MORPHOLOGY_BLOCK_KIND,
       };
       continue;
     }
@@ -129,7 +152,9 @@ function getFenceRanges(lines: string[]): Array<{ start: number; end: number }> 
   }
 
   if (activeEudicBlockFence) {
-    fenceRanges.push({ start: activeEudicBlockFence.openingLine, end: activeEudicBlockFence.openingLine });
+    if (activeEudicBlockFence.morphology) {
+      fenceRanges.push({ start: activeEudicBlockFence.openingLine, end: lines.length - 1, morphology: true });
+    }
   }
 
   return fenceRanges;
@@ -191,9 +216,13 @@ function createReferenceFileContent(rawText: string, stem: string): string {
 function getPendingReferenceBlocks(markdown: string): PendingReferenceBlock[] {
   const lines = markdown.replace(/\r\n?/g, "\n").split("\n");
   const blocks: PendingReferenceBlock[] = [];
+  if (!lines.some(isPendingReferenceFence)) {
+    return blocks;
+  }
+  const morphologyRanges = getFenceRanges(lines).filter((range) => range.morphology);
 
   for (let lineIndex = 0; lineIndex < lines.length; lineIndex += 1) {
-    if (!isPendingReferenceFence(lines[lineIndex] ?? "")) {
+    if (!isPendingReferenceFence(lines[lineIndex] ?? "") || rangeTouchesAnyLine(lineIndex, lineIndex, morphologyRanges)) {
       continue;
     }
 
@@ -266,6 +295,7 @@ export class ReferenceNoteService {
     this.assertSingleCursorAllowed(lines, cursor.line);
 
     const paragraphRange = this.getParagraphRange(lines, cursor.line);
+    this.assertReplaceRangeAllowed(markdown, paragraphRange.from, paragraphRange.to);
     const paragraphText = editor.getRange(paragraphRange.from, paragraphRange.to);
     const createdReference = await this.createReference(paragraphText);
     editor.replaceRange(createdReference.embed, paragraphRange.from, paragraphRange.to, "eudic-sync");
@@ -317,6 +347,10 @@ export class ReferenceNoteService {
       throw new Error("Place the cursor inside an eudic-block first.");
     }
 
+    if (block.kind === MORPHOLOGY_BLOCK_KIND) {
+      throw new Error("Keep Morph. in its source note. Embed its block ID to reuse it.");
+    }
+
     if (block.closingLine === null) {
       throw new Error("Complete the current eudic-block closing fence first.");
     }
@@ -353,6 +387,9 @@ export class ReferenceNoteService {
     }
 
     const fenceRanges = getFenceRanges(lines);
+    if (rangeTouchesAnyLine(from.line, touchedEndLine, fenceRanges.filter((range) => range.morphology))) {
+      throw new Error("Keep Morph. and its block ID in the source note.");
+    }
     if (rangeTouchesAnyLine(from.line, touchedEndLine, fenceRanges)) {
       throw new Error("Do not create references from inside an existing code fence.");
     }
@@ -369,6 +406,9 @@ export class ReferenceNoteService {
     }
 
     const fenceRanges = getFenceRanges(lines);
+    if (rangeTouchesAnyLine(lineIndex, lineIndex, fenceRanges.filter((range) => range.morphology))) {
+      throw new Error("Keep Morph. and its block ID in the source note.");
+    }
     if (rangeTouchesAnyLine(lineIndex, lineIndex, fenceRanges)) {
       throw new Error("Move the cursor out of an existing code fence first.");
     }
@@ -405,10 +445,13 @@ export class ReferenceNoteService {
   }
 
   private async createReference(rawText: string): Promise<{ storedRef: string; embed: string }> {
-    const referenceFolderPath = this.pathScope.getPrimaryReferenceFolderPath();
-    if (!referenceFolderPath) {
+    const referenceRoot = this.pathScope.getPrimaryReferenceFolderPath();
+    if (!referenceRoot) {
       throw new Error("No reference folder is configured.");
     }
+
+    const referenceFolderPath =
+      referenceRoot === "Vocabulary/References" ? `${referenceRoot}/Blocks` : referenceRoot;
 
     await this.ensureFolderPath(referenceFolderPath);
 
@@ -443,7 +486,10 @@ export class ReferenceNoteService {
     }
 
     const fileContent = createReferenceFileContent(rawText, stem);
-    await this.app.vault.create(referenceFilePath, fileContent);
+    await this.app.vault.create(
+      referenceFilePath,
+      prependReferenceFrontmatter(fileContent, createEudicLinkId("reference"), "block"),
+    );
 
     const storedRef = this.pathScope.toStoredReferenceMarkdownStem(referenceFilePath);
     if (!storedRef) {

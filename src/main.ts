@@ -41,10 +41,14 @@ import { waitForCachedFrontmatterString } from "./frontmatter-cache-settle";
 import { ManagedFileRegistry } from "./managed-file-registry";
 import { ManagedIndexCoordinator, type ManagedIndexDiagnostics } from "./managed-index-coordinator";
 import { getFrontmatter, readNullableString } from "./note-metadata";
+import { transformEudicBlockForRender } from "./html-renderer";
+import { prepareWordOutputMarkdown } from "./word-output";
 import { PathScope } from "./path-scope";
 import { PerformanceMonitor } from "./performance-monitor";
 import { ReferenceGraphService } from "./reference-index-service";
 import { resolveManagedReferencePaths } from "./reference-links";
+import { applyRootReconcile, planRootReconcile } from "./root-reconcile";
+import { ensureReferenceProperties, getReferenceType, needsReferenceTypeBackfill, prependReferenceFrontmatter } from "./reference-properties";
 import { getReferenceSyncCompletionNotice, selectReferenceSyncTargets } from "./reference-sync";
 import { SemanticBlockAutomationResolver } from "./semantic-block-automation-resolver";
 import {
@@ -211,20 +215,6 @@ function hasYamlFrontmatter(markdown: string): boolean {
   return /^---\s*\n[\s\S]*?\n---(?:\s*\n|$)/.test(markdown);
 }
 
-function prependReferenceFrontmatter(markdown: string, linkId: string): string {
-  const body = markdown.replace(/^\uFEFF/, "");
-  const frontmatterBlock = [
-    "---",
-    `${FRONTMATTER_KEYS.eudicLinkId}: ${linkId}`,
-    "---",
-  ].join("\n");
-  if (body.trim().length === 0) {
-    return `${frontmatterBlock}\n`;
-  }
-
-  return `${frontmatterBlock}\n\n${body}`;
-}
-
 async function copyTextToClipboard(text: string): Promise<void> {
   if (navigator.clipboard?.writeText) {
     await navigator.clipboard.writeText(text);
@@ -331,6 +321,7 @@ export default class EudicSyncPlugin extends Plugin {
   private settingsSaveQueue: Promise<void> = Promise.resolve();
   private activeBatchAbortController: AbortController | null = null;
   private referenceNoteService!: ReferenceNoteService;
+  private reconcilingRootEntry = false;
   private syncService!: SyncService;
   private studylistService!: StudylistService;
   private commandController!: EudicSyncCommandController;
@@ -419,10 +410,13 @@ export default class EudicSyncPlugin extends Plugin {
       getActiveMarkdownFile: () => this.getActiveMarkdownFile(),
       getDisplayWordContext: (file) => this.getDisplayWordContext(file),
       isManagedReferenceFile: (file) => this.pathScope.isReferencePath(file.path),
+      isManagedRootEntry: (file) => this.pathScope.isReferencePath(file.path) &&
+        getReferenceType(getFrontmatter(this.app, file)) === "root",
       actions: {
         syncCurrentWord: () => this.syncCurrentWord(),
         syncAllDirtyWords: () => this.syncAllDirtyWords(),
         syncCurrentReferenceWords: () => this.syncCurrentReferenceWords(),
+        reconcileRootEntry: (file) => this.reconcileRootEntry(file),
         syncWordsReferencingReference: (file) => this.syncWordsReferencingReference(file),
         resyncAliasesForCurrentWord: () => this.resyncAliasesForCurrentWord(),
         deleteCurrentWordNoteInEudic: () => this.deleteCurrentWordNoteInEudic(),
@@ -519,6 +513,19 @@ export default class EudicSyncPlugin extends Plugin {
       );
     }
 
+    if (impact.changedKeys.includes("includeMorphologyInEudicNotes")) {
+      await this.managedIndexCoordinator.ensureReady();
+      for (const file of this.managedFiles.getWordFiles()) {
+        if (!this.syncService.canSyncFile(file)) continue;
+        const source = this.getOpenMarkdownViewForFile(file)?.editor.getValue() ?? await this.app.vault.cachedRead(file);
+        if (prepareWordOutputMarkdown(source, true) !== prepareWordOutputMarkdown(source, false)) {
+          this.syncService.invalidateWordRenderCache(file.path);
+          await this.markWordDirtyWithAutomaticDeferral(file);
+        }
+      }
+      this.refreshUi();
+    }
+
     if (impact.refreshUi) {
       this.refreshUi();
     }
@@ -559,17 +566,14 @@ export default class EudicSyncPlugin extends Plugin {
         ? new EudicBlockInteractionRenderChild(el, enterEditMode)
         : new MarkdownRenderChild(el);
       ctx.addChild(child);
-      const semanticOptions = await this.getSemanticBlockTransformOptionsForSourcePath(
-        ctx.sourcePath,
-        this.getActiveWordFileForSemanticPreview(),
-      );
+      const currentWord = this.getActiveWordFileForSemanticPreview();
+      const semanticOptions = await this.getSemanticBlockTransformOptionsForSourcePath(ctx.sourcePath, currentWord);
+      const markdown = openingFence.kind === "Cog." && this.pathScope.isReferencePath(ctx.sourcePath) && source.includes("![[")
+        ? await transformEudicBlockForRender(this.app, this.pathScope, openingFence.kind, source, ctx.sourcePath, semanticOptions)
+        : renderEudicBlockToMarkdown(openingFence.kind, source, semanticOptions);
       await MarkdownRenderer.render(
         this.app,
-        renderEudicBlockToMarkdown(
-          openingFence.kind,
-          source,
-          semanticOptions,
-        ),
+        markdown,
         el,
         ctx.sourcePath,
         child,
@@ -1072,8 +1076,13 @@ export default class EudicSyncPlugin extends Plugin {
         await this.ensureReferenceManagedFrontmatter(file);
       }
       const lookup = await this.referenceIndex.findWordsReferencingWithFallback(file.path);
-      await this.markWordsDirtyByPaths(lookup.wordPaths);
-      this.invalidateSemanticReferenceCaches(lookup.affectedReferencePaths);
+      const blocks = await this.syncService.invalidateChangedReferenceBlocks(file.path);
+      const type = getReferenceType(getFrontmatter(this.app, file));
+      const unchanged = new Set(type === "root" || type === "affix" ? blocks.unchanged : []);
+      await this.markWordsDirtyByPaths(new Set([
+        ...lookup.wordPaths.filter((wordPath) => !unchanged.has(wordPath)), ...blocks.changed,
+      ]));
+      this.invalidateSemanticReferenceCaches(lookup.affectedReferencePaths, unchanged);
       this.refreshUi();
     }
   }
@@ -1174,7 +1183,8 @@ export default class EudicSyncPlugin extends Plugin {
 
     if (this.pathScope.isReferencePath(normalizedPath)) {
       const lookup = await this.referenceIndex.findWordsReferencingWithFallback(normalizedPath);
-      await this.markWordsDirtyByPaths(lookup.wordPaths);
+      const blocks = await this.syncService.invalidateChangedReferenceBlocks(normalizedPath);
+      await this.markWordsDirtyByPaths(new Set([...lookup.wordPaths, ...blocks.changed]));
       this.referenceIndex.invalidate([normalizedPath]);
       this.invalidateSemanticReferenceCaches(lookup.affectedReferencePaths);
       this.clearWordStatusOverride(normalizedPath);
@@ -1210,6 +1220,8 @@ export default class EudicSyncPlugin extends Plugin {
     let shouldRepairAffectedReferenceMetadata = false;
 
     if (this.pathScope.isReferencePath(normalizedOldPath)) {
+      const blocks = await this.syncService.invalidateChangedReferenceBlocks(normalizedOldPath);
+      for (const wordPath of blocks.changed) impactedWordPaths.add(wordPath);
       await this.managedIndexCoordinator.ensureReady();
       const lookup = await this.referenceIndex.findWordsReferencingWithFallback(normalizedOldPath);
       for (const wordPath of lookup.wordPaths) {
@@ -1282,7 +1294,7 @@ export default class EudicSyncPlugin extends Plugin {
     this.refreshUi();
   }
 
-  private async markWordsDirtyByPaths(paths: string[]): Promise<void> {
+  private async markWordsDirtyByPaths(paths: Iterable<string>): Promise<void> {
     for (const path of paths) {
       const file = this.managedFiles.getFile(path) ?? this.app.vault.getFileByPath(path);
       if (!file || file.extension !== "md") {
@@ -1947,6 +1959,128 @@ export default class EudicSyncPlugin extends Plugin {
     new Notice(summary, 8000);
   }
 
+  private async reconcileRootEntry(file: TFile): Promise<void> {
+    if (this.reconcilingRootEntry) {
+      new Notice(`${PLUGIN_NAME}: a Root Entry preview or update is already open.`);
+      return;
+    }
+    this.reconcilingRootEntry = true;
+
+    try {
+      const plan = await planRootReconcile(
+        this.app, this.pathScope, file, this.app.vault.getMarkdownFiles().filter((note) => this.pathScope.isWordPath(note.path)),
+      );
+      const changedWords = plan.words.filter((note) => note.before !== note.after);
+      const changes = changedWords.length + Number(plan.root.before !== plan.root.after);
+      const lines = [
+        `${changes} file(s) to update, ${plan.addedCog} shared Cog. link(s) to add, ${plan.deduplicatedCog} duplicate(s) to remove.`,
+        `${plan.migratedMorph} Morph. block(s) to move and ${plan.reusedMorph} to reuse.`,
+        ...(plan.pending.length ? [`Kept in source or missing Word Entry · ${plan.pending.join(", ")}`] : []),
+        ...plan.conflicts.map((conflict) => `Skipped · ${conflict}`),
+      ];
+      if (!changes && !plan.pending.length && !plan.conflicts.length) {
+        new Notice(`${PLUGIN_NAME}: Root Entry is already reconciled.`);
+        return;
+      }
+      const confirmed = await confirmEudicAction(
+        this.app, `Reconcile ${file.basename}`, lines, changes ? "Apply changes" : "Done",
+        (container) => {
+          for (const note of [...changedWords, plan.root].filter((candidate) => candidate.before !== candidate.after)) {
+            const details = container.createEl("details");
+            details.createEl("summary", { text: note.path });
+            const before = note.before.split(/\r?\n/);
+            const after = note.after.split(/\r?\n/);
+            let start = 0;
+            while (start < before.length && start < after.length && before[start] === after[start]) start += 1;
+            let removedEnd = before.length;
+            let addedEnd = after.length;
+            while (removedEnd > start && addedEnd > start && before[removedEnd - 1] === after[addedEnd - 1]) {
+              removedEnd -= 1;
+              addedEnd -= 1;
+            }
+            details.createEl("pre", { text: [
+              `@@ Line ${start + 1} @@`,
+              ...before.slice(start, removedEnd).map((line) => `- ${line}`),
+              ...after.slice(start, addedEnd).map((line) => `+ ${line}`),
+            ].join("\n") });
+          }
+        },
+      );
+      if (!confirmed || !changes) return;
+
+      const assertAvailable = (target: TFile, path: string, before: string, after = before): void => {
+        if (this.isUnloaded || this.app.vault.getFileByPath(path) !== target ||
+            (target !== file && !this.pathScope.isWordPath(path)) ||
+            (target === file && !this.pathScope.isReferencePath(path))) {
+          throw new Error(`File or managed folder changed. Run the preview again · ${path}`);
+        }
+        if (this.isSyncInFlight(target)) {
+          throw new Error(`Wait for the active word sync before applying · ${path}`);
+        }
+        const normalize = (value: string) => value.replace(/\r\n/g, "\n");
+        for (const leaf of this.app.workspace.getLeavesOfType("markdown")) {
+          const view = leaf.view;
+          if (view instanceof MarkdownView && view.file?.path === path) {
+            const value = normalize(view.editor.getValue());
+            if (value !== normalize(before) && value !== normalize(after)) {
+              throw new Error(`Save or close the changed editor, then run the preview again · ${path}`);
+            }
+          }
+        }
+      };
+
+      const result = await applyRootReconcile(plan, {
+        assertCurrent: async (note, expected) => {
+          const disk = await this.app.vault.read(note.file);
+          assertAvailable(note.file, note.path, note.before, expected);
+          if (disk !== expected) throw new Error(`The file changed. Run the preview again · ${note.path}`);
+        },
+        write: async (note) => {
+          let suppressed = false;
+          try {
+            await this.app.vault.process(note.file, (current) => {
+              assertAvailable(note.file, note.path, note.before);
+              if (current !== note.before) throw new Error(`The file changed. Run the preview again · ${note.path}`);
+              this.suppressPath(note.path);
+              suppressed = true;
+              return note.after;
+            });
+          } catch (error) {
+            if (suppressed) this.clearSuppression(note.path);
+            throw error;
+          }
+        },
+      });
+      const maintenanceErrors: string[] = [];
+      for (const note of result.changed) {
+        try {
+          if (note.file === file) {
+            this.invalidateSemanticReferenceCaches([note.path]);
+            continue;
+          }
+          await this.enqueueWordLifecycle(note.file, async () => {
+            this.syncService.invalidateWordRenderCache(note.path);
+            const current = await this.app.vault.read(note.file);
+            const update = await this.managedIndexCoordinator.updateWord(note.file, current);
+            this.scheduleReferenceUsageRefresh(update.affectedReferencePaths);
+            if (!update.disabled) await this.markWordDirtyWithAutomaticDeferral(note.file);
+            this.wordSyncSignatures.set(normalizePath(note.path), getWordSyncSignature(current));
+          });
+        } catch (error) {
+          maintenanceErrors.push(`${note.path} · ${toErrorMessage(error)}`);
+        }
+      }
+      this.refreshUi();
+      new Notice(`${PLUGIN_NAME}: updated ${result.changed.length} of ${changes} file(s).` +
+        (result.error ? ` ${result.error}` : "") +
+        (maintenanceErrors.length ? ` Index or status refresh incomplete · ${maintenanceErrors.join(" · ")}` : ""), 12000);
+    } catch (error) {
+      new Notice(`${PLUGIN_NAME}: ${toErrorMessage(error)}`);
+    } finally {
+      this.reconcilingRootEntry = false;
+    }
+  }
+
   private async createReferenceFromSelection(): Promise<void> {
     await this.withActiveWordView(async (view) => {
       const result = await this.referenceNoteService.createReferenceFromSelection(view);
@@ -2550,10 +2684,10 @@ export default class EudicSyncPlugin extends Plugin {
     this.vaultEventController.scheduleReferenceUsageRefresh(paths);
   }
 
-  private invalidateSemanticReferenceCaches(referencePaths?: Iterable<string>): void {
+  private invalidateSemanticReferenceCaches(referencePaths?: Iterable<string>, preserveWordCache?: ReadonlySet<string>): void {
     const paths = referencePaths ? Array.from(referencePaths) : undefined;
     this.semanticBlockAutomation.invalidateReferenceLinkTargets(paths);
-    this.syncService?.invalidateSemanticBlockReferenceCache(paths);
+    this.syncService?.invalidateSemanticBlockReferenceCache(paths, preserveWordCache);
   }
 
   private async refreshReferenceUsage(referencePaths?: Iterable<string>): Promise<void> {
@@ -2815,21 +2949,22 @@ export default class EudicSyncPlugin extends Plugin {
 
     const frontmatter = getFrontmatter(this.app, file);
     const existingLinkId = readEudicLinkId(frontmatter);
-    const nextLinkId = existingLinkId ?? createEudicLinkId("reference");
-    const markdown = await this.app.vault.cachedRead(file);
-    if (hasYamlFrontmatter(markdown)) {
-      if (existingLinkId === nextLinkId) {
-        return nextLinkId;
-      }
-
-      await this.writeFrontmatter(file, (nextFrontmatter) => {
-        nextFrontmatter[FRONTMATTER_KEYS.eudicLinkId] = nextLinkId;
-      });
-      return nextLinkId;
+    if (existingLinkId && !needsReferenceTypeBackfill(frontmatter)) {
+      return existingLinkId;
     }
 
-    await this.writeMarkdown(file, prependReferenceFrontmatter(markdown, nextLinkId));
-    return nextLinkId;
+    const markdown = await this.app.vault.cachedRead(file);
+    if (hasYamlFrontmatter(markdown)) {
+      let linkId = existingLinkId ?? createEudicLinkId("reference");
+      await this.writeFrontmatter(file, (nextFrontmatter) => {
+        linkId = ensureReferenceProperties(nextFrontmatter, linkId);
+      });
+      return linkId;
+    }
+
+    const linkId = existingLinkId ?? createEudicLinkId("reference");
+    await this.writeMarkdown(file, prependReferenceFrontmatter(markdown, linkId));
+    return linkId;
   }
 
   private async ensureAllReferenceManagedFrontmatter(): Promise<void> {

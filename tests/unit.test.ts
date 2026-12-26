@@ -2103,8 +2103,8 @@ try {
     },
   });
   (syncUrlService as unknown as {
-    renderFinalWordNoteHtml: () => Promise<{ finalNoteHtml: string }>;
-  }).renderFinalWordNoteHtml = async () => ({ finalNoteHtml: "<p>A fruit.</p>" });
+    renderFinalWordNoteHtml: () => Promise<{ finalNoteHtml: string; dependencies: [] }>;
+  }).renderFinalWordNoteHtml = async () => ({ finalNoteHtml: "<p>A fruit.</p>", dependencies: [] });
   const syncUrlResult = await syncUrlService.syncWord(syncUrlFile);
   assert.equal(uploadedWord, "apple");
   assert.equal(syncUrlResult.status, "synced");
@@ -2122,10 +2122,10 @@ try {
   uploadedWord = null;
   syncUrlMarkdownByPath.set(syncUrlFile.path, "original local body");
   (syncUrlService as unknown as {
-    renderFinalWordNoteHtml: () => Promise<{ finalNoteHtml: string }>;
+    renderFinalWordNoteHtml: () => Promise<{ finalNoteHtml: string; dependencies: [] }>;
   }).renderFinalWordNoteHtml = async () => {
     syncUrlMarkdownByPath.set(syncUrlFile.path, "edited after prepare");
-    return { finalNoteHtml: "<p>original local body</p>" };
+    return { finalNoteHtml: "<p>original local body</p>", dependencies: [] };
   };
   const changedDuringPrepareResult = await syncUrlService.syncWord(syncUrlFile, { force: true });
   assert.equal(uploadedWord, null);
@@ -4418,11 +4418,15 @@ assert.equal(
 const registeredCommands: Array<Record<string, unknown>> = [];
 let activeCommandFile: TFile | null = new TFile("References/ref-test.md");
 let referenceCommandRuns = 0;
+let reconciledRoot: TFile | null = null;
 let referenceMenuFile: TFile | null = null;
 let wordMenuFile: TFile | null = null;
 let fileMenuHandler: ((menu: unknown, file: TFile) => void) | null = null;
 const commandActions = new Proxy({}, {
   get: (_target, property) => {
+    if (property === "reconcileRootEntry") {
+      return async (file: TFile) => { reconciledRoot = file; };
+    }
     if (property === "syncCurrentReferenceWords") {
       return async () => {
         referenceCommandRuns += 1;
@@ -4463,9 +4467,22 @@ const commandController = new EudicSyncCommandController({
   getActiveMarkdownFile: () => activeCommandFile,
   getDisplayWordContext: () => null,
   isManagedReferenceFile: (file: TFile) => file.path.startsWith("References/"),
+  isManagedRootEntry: (file: TFile) => file.path.startsWith("References/Roots/"),
   actions: commandActions,
 } as never);
 commandController.registerCommands();
+const reconcileRootCommand = registeredCommands.find((command) => command.id === "reconcile-root-entry");
+assert.ok(reconcileRootCommand);
+const reconcileCheckCallback = reconcileRootCommand.checkCallback as (checking: boolean) => boolean;
+const initialCommandFile = activeCommandFile;
+assert.equal(reconcileCheckCallback(false), false);
+const commandRoot = new TFile("References/Roots/-test-.md");
+activeCommandFile = commandRoot;
+assert.equal(reconcileCheckCallback(true), true);
+assert.equal(reconciledRoot, null);
+assert.equal(reconcileCheckCallback(false), true);
+assert.equal(reconciledRoot, commandRoot);
+activeCommandFile = initialCommandFile;
 const referenceCommand = registeredCommands.find((command) => command.id === "sync-current-reference-words");
 assert.ok(referenceCommand);
 assert.equal(referenceCommand.name, "Sync words referencing current Reference");

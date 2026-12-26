@@ -434,6 +434,15 @@ export class EudicSyncSettingTab extends PluginSettingTab {
       });
 
     new Setting(syncOutputSection)
+      .setName("Include morphology in Eudic notes")
+      .setDesc("Include the current word's Morph. block in Eudic. Obsidian still shows the block in either mode.")
+      .addToggle((toggle) => {
+        toggle.setValue(settings.includeMorphologyInEudicNotes).onChange(async (value) => {
+          await this.plugin.updateSettings({ includeMorphologyInEudicNotes: value });
+        });
+      });
+
+    new Setting(syncOutputSection)
       .setName("Auto-sync when leaving word")
       .setDesc("When enabled, leaving a dirty word note schedules an automatic sync for that word.")
       .addToggle((toggle) => {

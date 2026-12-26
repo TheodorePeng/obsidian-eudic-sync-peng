@@ -8,6 +8,7 @@ interface CommandControllerActions {
   syncCurrentWord: () => Promise<void>;
   syncAllDirtyWords: () => Promise<void>;
   syncCurrentReferenceWords: () => Promise<void>;
+  reconcileRootEntry: (file: TFile) => Promise<void>;
   syncWordsReferencingReference: (file: TFile) => Promise<void>;
   resyncAliasesForCurrentWord: () => Promise<void>;
   deleteCurrentWordNoteInEudic: () => Promise<void>;
@@ -41,6 +42,7 @@ interface CommandControllerOptions {
   getActiveMarkdownFile: () => TFile | null;
   getDisplayWordContext: (file: TFile) => WordNoteContext | null;
   isManagedReferenceFile: (file: TFile) => boolean;
+  isManagedRootEntry?: (file: TFile) => boolean;
   actions: CommandControllerActions;
 }
 
@@ -65,6 +67,17 @@ export class EudicSyncCommandController {
       name: "Sync all dirty words",
       callback: () => {
         void this.options.actions.syncAllDirtyWords();
+      },
+    });
+
+    this.options.plugin.addCommand({
+      id: "reconcile-root-entry",
+      name: "Reconcile Root Entry",
+      checkCallback: (checking) => {
+        const file = this.options.getActiveMarkdownFile();
+        if (!file || !this.options.isManagedRootEntry?.(file)) return false;
+        if (!checking) void this.options.actions.reconcileRootEntry(file);
+        return true;
       },
     });
 

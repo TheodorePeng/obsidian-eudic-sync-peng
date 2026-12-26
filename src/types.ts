@@ -5,6 +5,7 @@ export type EudicNoteOutputMode = "minimal" | "compatible";
 export type ScopedPathKind = "word" | "reference" | "other";
 export type EudicLinkKind = "word" | "reference";
 export type EudicStudylistSource = "eudic" | "obsidian";
+export type ReferenceType = "block" | "root" | "affix";
 export type ReferenceMetadataWriteMode = "auto" | "manual" | "off";
 
 export interface EudicStudylistCategory {
@@ -31,6 +32,7 @@ export interface EudicSyncSettings {
   studylistCache: EudicStudylistCache;
   newWordDefaultStudylists: EudicStudylistCategory[];
   noteOutputMode: EudicNoteOutputMode;
+  includeMorphologyInEudicNotes: boolean;
   noteOutputFormatVersion: number;
   enableAutoBoldMarkersOnEdit: boolean;
   boldMarkers: string[];

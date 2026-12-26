@@ -1,3 +1,5 @@
+import { MORPHOLOGY_BLOCK_KIND } from "./constants";
+
 export interface BoldMarkerFormatResult {
   markdown: string;
   changed: boolean;
@@ -99,6 +101,7 @@ function collectFencedCodeRanges(
   let genericFenceStart: number | null = null;
   let genericFenceMarker: string | null = null;
   let eudicBlockFenceToken: string | null = null;
+  let morphologyStart: number | null = null;
 
   for (let index = 0; index < lines.length; index += 2) {
     const line = lines[index] ?? "";
@@ -119,8 +122,9 @@ function collectFencedCodeRanges(
 
     if (eudicBlockFenceToken !== null) {
       if (isClosingEudicBlockFenceLine(line, eudicBlockFenceToken)) {
-        ranges.push({ from: offset, to: offset + lineWithNewline.length });
+        ranges.push({ from: morphologyStart ?? offset, to: offset + lineWithNewline.length });
         eudicBlockFenceToken = null;
+        morphologyStart = null;
       }
 
       offset += lineWithNewline.length;
@@ -132,6 +136,11 @@ function collectFencedCodeRanges(
       if (eudicFenceToken) {
         ranges.push({ from: offset, to: offset + lineWithNewline.length });
         eudicBlockFenceToken = eudicFenceToken;
+        const kind = line.match(EUDIC_BLOCK_OPENING_FENCE_PATTERN)?.[3]
+          ?.split("kind=")[1]?.trim().replace(/^["']|["']$/g, "");
+        if (kind === MORPHOLOGY_BLOCK_KIND) {
+          morphologyStart = offset;
+        }
         offset += lineWithNewline.length;
         continue;
       }
@@ -147,6 +156,9 @@ function collectFencedCodeRanges(
 
   if (genericFenceStart !== null) {
     ranges.push({ from: genericFenceStart, to: markdown.length });
+  }
+  if (morphologyStart !== null) {
+    ranges.push({ from: morphologyStart, to: markdown.length });
   }
 }
 
@@ -196,6 +208,9 @@ export function getProtectedRanges(
   collectInlineRegexRanges(markdown, /\[\[[^\]\n]+\]\]/g, ranges);
   collectInlineRegexRanges(markdown, /<\/?[A-Za-z][^>\n]*>/g, ranges);
   collectInlineRegexRanges(markdown, URL_PATTERN, ranges);
+  if (resolved.protectEudicBlockFences) {
+    collectInlineRegexRanges(markdown, /(?:^|[ \t])\^[A-Za-z0-9][A-Za-z0-9_-]*[ \t]*\r?$/gm, ranges);
+  }
 
   return mergeRanges(ranges);
 }

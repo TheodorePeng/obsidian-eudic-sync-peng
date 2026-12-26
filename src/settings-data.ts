@@ -11,6 +11,7 @@ const IMPORTABLE_SETTINGS_KEYS = [
   "authorizationToken",
   "newWordDefaultStudylists",
   "noteOutputMode",
+  "includeMorphologyInEudicNotes",
   "enableAutoBoldMarkersOnEdit",
   "boldMarkers",
   "enableSemanticBlockWordBold",
@@ -331,6 +332,7 @@ export function migrateLoadedSettings(rawData: unknown): SettingsLoadResult {
     studylistCache,
     newWordDefaultStudylists,
     noteOutputMode: readNoteOutputMode(raw.noteOutputMode),
+    includeMorphologyInEudicNotes: readBoolean(raw.includeMorphologyInEudicNotes, true),
     noteOutputFormatVersion: isRecord(rawData)
       ? rawNoteOutputFormatVersion
       : NOTE_OUTPUT_FORMAT_VERSION,
@@ -391,6 +393,7 @@ export function migrateLoadedSettings(rawData: unknown): SettingsLoadResult {
     !hasExactStudylistCategories(raw.newWordDefaultStudylists, settings.newWordDefaultStudylists) ||
     "defaultStudylistSource" in raw ||
     !("noteOutputFormatVersion" in raw) ||
+    typeof raw.includeMorphologyInEudicNotes !== "boolean" ||
     !("enableAutoBoldMarkersOnEdit" in raw) ||
     !("boldMarkers" in raw) ||
     !("enableSemanticBlockWordBold" in raw) ||

@@ -1,3 +1,4 @@
+import { MORPHOLOGY_BLOCK_KIND } from "./constants";
 import type { EudicSyncSettings } from "./types";
 import {
   findContainingRange,
@@ -377,7 +378,7 @@ export function transformSemanticBlockBody(
   rawBody: string,
   options?: SemanticBlockTransformOptions | null,
 ): string {
-  if (!options) {
+  if (!options || kind === MORPHOLOGY_BLOCK_KIND) {
     return rawBody;
   }
 

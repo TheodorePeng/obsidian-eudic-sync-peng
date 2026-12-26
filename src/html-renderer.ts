@@ -10,6 +10,8 @@ import type { PathScope } from "./path-scope";
 import {
   expandManagedReferenceEmbedsInMarkdownSegments,
   type ExpandedReferenceMarkdownSegment,
+  type ReferenceRenderContext,
+  type RenderedReferenceDependency,
 } from "./reference-embed-expander";
 import { protectLeadingThematicBreakFromFrontmatter } from "./render-markdown-frontmatter";
 import {
@@ -30,6 +32,7 @@ export type SemanticBlockTransformOptionsSource =
 export interface RenderedMarkdownHtml {
   html: string;
   authoredGapMarkerId: string;
+  dependencies?: RenderedReferenceDependency[];
 }
 
 function waitForFrame(): Promise<void> {
@@ -61,6 +64,7 @@ async function expandReferenceSegments(
   sourcePath: string,
   embeddedFromPath?: string,
   authoredGapMarkerId?: string,
+  context?: ReferenceRenderContext,
 ): Promise<ExpandedReferenceMarkdownSegment[]> {
   return pathScope
     ? expandManagedReferenceEmbedsInMarkdownSegments(
@@ -72,6 +76,7 @@ async function expandReferenceSegments(
         0,
         embeddedFromPath,
         authoredGapMarkerId,
+        context,
       )
     : [{ markdown, sourcePath, embeddedFromPath }];
 }
@@ -84,6 +89,7 @@ async function transformRegularMarkdownForEudicRender(
   semanticOptions?: SemanticBlockTransformOptionsSource,
   embeddedFromPath?: string,
   authoredGapMarkerId?: string,
+  context?: ReferenceRenderContext,
 ): Promise<string> {
   const segments = await expandReferenceSegments(
     app,
@@ -92,6 +98,7 @@ async function transformRegularMarkdownForEudicRender(
     sourcePath,
     embeddedFromPath,
     authoredGapMarkerId,
+    context,
   );
   const transformedMarkdownSegments: string[] = [];
 
@@ -107,7 +114,7 @@ async function transformRegularMarkdownForEudicRender(
   return transformedMarkdownSegments.join("");
 }
 
-async function transformEudicBlockForRender(
+export async function transformEudicBlockForRender(
   app: App,
   pathScope: PathScope | undefined,
   kind: string,
@@ -115,8 +122,9 @@ async function transformEudicBlockForRender(
   sourcePath: string,
   semanticOptions?: SemanticBlockTransformOptionsSource,
   authoredGapMarkerId?: string,
+  context?: ReferenceRenderContext,
 ): Promise<string> {
-  const bodySegments = await expandReferenceSegments(app, pathScope, body, sourcePath, undefined, authoredGapMarkerId);
+  const bodySegments = await expandReferenceSegments(app, pathScope, body, sourcePath, undefined, authoredGapMarkerId, context);
   const transformedBodySegments: string[] = [];
 
   for (const segment of bodySegments) {
@@ -136,6 +144,7 @@ export async function transformMarkdownForEudicRender(
   sourcePath: string,
   semanticOptions?: SemanticBlockTransformOptionsSource,
   authoredGapMarkerId?: string,
+  context?: ReferenceRenderContext,
 ): Promise<string> {
   const normalizedMarkdown = authoredGapMarkerId
     ? annotateAuthoredBlankLines(normalizeMarkdown(markdown), authoredGapMarkerId)
@@ -158,6 +167,7 @@ export async function transformMarkdownForEudicRender(
         semanticOptions,
         undefined,
         authoredGapMarkerId,
+        context,
       ),
     );
     regularLines = [];
@@ -194,6 +204,7 @@ export async function transformMarkdownForEudicRender(
         sourcePath,
         semanticOptions,
         authoredGapMarkerId,
+        context,
       ),
     );
     lineIndex = closingLineIndex;
@@ -219,27 +230,26 @@ export class HtmlRenderer {
     markdown: string,
     sourcePath: string,
     semanticOptions?: SemanticBlockTransformOptionsSource,
+    forSync = false,
   ): Promise<RenderedMarkdownHtml> {
     const container = document.createElement("div");
     const component = new Component();
     const authoredGapMarkerId = globalThis.crypto.randomUUID();
     component.load();
-    const transformedMarkdown = await transformMarkdownForEudicRender(
-      this.app,
-      this.pathScope,
-      markdown,
-      sourcePath,
-      semanticOptions,
-      authoredGapMarkerId,
-    );
-    const renderableMarkdown = protectLeadingThematicBreakFromFrontmatter(transformedMarkdown);
+    const dependencies: RenderedReferenceDependency[] = [];
 
     try {
+      const transformedMarkdown = await transformMarkdownForEudicRender(
+        this.app, this.pathScope, markdown, sourcePath, semanticOptions, authoredGapMarkerId,
+        { forSync, dependencies, files: new Map() },
+      );
+      const renderableMarkdown = protectLeadingThematicBreakFromFrontmatter(transformedMarkdown);
       await MarkdownRenderer.render(this.app, renderableMarkdown, container, sourcePath, component);
       await waitForFrame();
       return {
         html: container.innerHTML,
         authoredGapMarkerId,
+        dependencies,
       };
     } finally {
       component.unload();

@@ -14,6 +14,7 @@ export const DEFAULT_NEW_WORD_STUDYLISTS = [
 ] as const;
 export const DEFAULT_SEMANTIC_BLOCK_WORD_BOLD_KINDS = ["n.", "v.", "a.", "adj.", "adv.", "vt.", "vi."] as const;
 export const DEFAULT_SEMANTIC_BLOCK_WORD_LINK_KINDS = ["Cog.", "Syn.", "Syn./Cog.", "Ant."] as const;
+export const MORPHOLOGY_BLOCK_KIND = "Morph.";
 export const DEFAULT_SEMANTIC_BLOCK_KIND_PRESETS = [
   "n.",
   "v.",
@@ -27,6 +28,7 @@ export const DEFAULT_SEMANTIC_BLOCK_KIND_PRESETS = [
   "Syn./Cog.",
   "Ant.",
   "P.S.",
+  MORPHOLOGY_BLOCK_KIND,
 ] as const;
 
 export const SYNC_STATUSES = new Set<EudicSyncStatus>([
@@ -44,6 +46,7 @@ export const DEFAULT_SETTINGS: EudicSyncSettings = {
   },
   newWordDefaultStudylists: DEFAULT_NEW_WORD_STUDYLISTS.map((category) => ({ ...category })),
   noteOutputMode: "minimal",
+  includeMorphologyInEudicNotes: true,
   noteOutputFormatVersion: NOTE_OUTPUT_FORMAT_VERSION,
   enableAutoBoldMarkersOnEdit: false,
   boldMarkers: ["n.", "e.g.", "Syn.", "Cog.", "P.S."],
@@ -81,6 +84,7 @@ export const FRONTMATTER_KEYS = {
   studylistLastError: "eudic_studylist_last_error",
   referencePaths: "reference_paths",
   legacyReferenceRefs: "example_refs",
+  referenceType: "reference_type",
   refCount: "ref_count",
   referencedBy: "referenced_by",
   referencedByLinks: "referenced_by_links",

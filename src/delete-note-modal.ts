@@ -14,6 +14,7 @@ class ConfirmDeleteEudicNoteModal extends Modal {
     private readonly messageLines: string[],
     private readonly onResolve: (confirmed: boolean) => void,
     private readonly confirmLabel: string,
+    private readonly renderDetails?: (container: HTMLElement) => void,
   ) {
     super(app);
   }
@@ -27,6 +28,7 @@ class ConfirmDeleteEudicNoteModal extends Modal {
       contentEl.createEl("p", { text: line });
     }
 
+    this.renderDetails?.(contentEl);
     new Setting(contentEl)
       .addButton((button) =>
         button.setButtonText("Cancel").onClick(() => {
@@ -177,9 +179,10 @@ export function confirmEudicAction(
   title: string,
   messageLines: string[],
   confirmLabel = "Continue",
+  renderDetails?: (container: HTMLElement) => void,
 ): Promise<boolean> {
   return new Promise((resolve) => {
-    const modal = new ConfirmDeleteEudicNoteModal(app, title, messageLines, resolve, confirmLabel);
+    const modal = new ConfirmDeleteEudicNoteModal(app, title, messageLines, resolve, confirmLabel, renderDetails);
     modal.open();
   });
 }

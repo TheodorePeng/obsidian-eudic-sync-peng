@@ -1,8 +1,9 @@
 import type { EditorPosition } from "obsidian";
-import { DEFAULT_SEMANTIC_BLOCK_KIND_PRESETS } from "./constants";
+import { DEFAULT_SEMANTIC_BLOCK_KIND_PRESETS, MORPHOLOGY_BLOCK_KIND } from "./constants";
 import type { SemanticBlockTransformOptions } from "./semantic-block-transform";
 import { transformSemanticBlockBody } from "./semantic-block-transform";
 import { trimBoundaryBlankLines } from "./word-body";
+import { renderMorphologyBlockToMarkdown } from "./morphology-block";
 
 export const EUDIC_BLOCK_LANGUAGE = "eudic-block";
 export const DEFAULT_EUDIC_BLOCK_KIND = "Cog.";
@@ -145,6 +146,10 @@ export function renderEudicBlockToMarkdown(
   rawBody: string,
   semanticOptions?: SemanticBlockTransformOptions | null,
 ): string {
+  if (kind === MORPHOLOGY_BLOCK_KIND) {
+    return renderMorphologyBlockToMarkdown(rawBody);
+  }
+
   const transformedBody = semanticOptions ? transformSemanticBlockBody(kind, rawBody, semanticOptions) : rawBody;
   const stackedLayout = hasLeadingBlankLine(transformedBody);
   const normalizedBody = trimBoundaryBlankLines(normalizeMarkdown(transformedBody));
@@ -316,7 +321,7 @@ export function findEudicBlockAtLine(markdown: string, targetLine: number): Eudi
   return null;
 }
 
-function findEudicBlockMatches(markdown: string): EudicBlockMatch[] {
+export function findEudicBlockMatches(markdown: string): EudicBlockMatch[] {
   const lines = normalizeMarkdown(markdown).split("\n");
   const blocks: EudicBlockMatch[] = [];
 
@@ -324,6 +329,13 @@ function findEudicBlockMatches(markdown: string): EudicBlockMatch[] {
     const currentLine = lines[lineIndex] ?? "";
     const openingFence = parseEudicBlockFenceLine(currentLine);
     if (!openingFence) {
+      const literalFence = currentLine.match(/^ {0,3}(`{3,}|~{3,})/)?.[1];
+      if (literalFence) {
+        do {
+          lineIndex += 1;
+        } while (lineIndex < lines.length &&
+          !isClosingEudicBlockFenceLine(lines[lineIndex] ?? "", literalFence));
+      }
       continue;
     }
 
@@ -419,6 +431,7 @@ export function normalizeEudicBlockKindsFromBody(
   const output: string[] = [];
   let changed = false;
   let normalizedCount = 0;
+  const inferredKinds = presetKinds.filter((kind) => kind.trim() !== MORPHOLOGY_BLOCK_KIND);
 
   for (let lineIndex = 0; lineIndex < lines.length; lineIndex += 1) {
     const currentLine = lines[lineIndex] ?? "";
@@ -441,8 +454,14 @@ export function normalizeEudicBlockKindsFromBody(
       continue;
     }
 
+    if (openingFence.kind === MORPHOLOGY_BLOCK_KIND) {
+      output.push(...lines.slice(lineIndex, closingLineIndex + 1));
+      lineIndex = closingLineIndex;
+      continue;
+    }
+
     const rawBody = lines.slice(lineIndex + 1, closingLineIndex).join("\n");
-    const extracted = extractLeadingPresetKindFromBody(rawBody, presetKinds);
+    const extracted = extractLeadingPresetKindFromBody(rawBody, inferredKinds);
     if (!extracted.kind) {
       output.push(currentLine, ...lines.slice(lineIndex + 1, closingLineIndex + 1));
       lineIndex = closingLineIndex;

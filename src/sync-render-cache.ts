@@ -1,3 +1,4 @@
+import type { RenderedReferenceDependency } from "./reference-embed-expander";
 import type { EudicSyncSettings } from "./types";
 
 export interface SyncRenderCacheKey {
@@ -12,6 +13,8 @@ export interface SyncRenderCacheKey {
 interface SyncRenderCacheEntry {
   key: SyncRenderCacheKey;
   finalNoteHtml: string;
+  dependencies: RenderedReferenceDependency[];
+  characters: number;
 }
 
 export interface SyncRenderCacheLimits {
@@ -75,6 +78,10 @@ export class SyncRenderCache {
   }
 
   get(key: SyncRenderCacheKey): string | null {
+    return this.getEntry(key)?.finalNoteHtml ?? null;
+  }
+
+  getEntry(key: SyncRenderCacheKey): SyncRenderCacheEntry | null {
     const entry = this.entries.get(key.wordPath);
     if (!entry || !keysEqual(entry.key, key)) {
       return null;
@@ -82,21 +89,28 @@ export class SyncRenderCache {
 
     this.entries.delete(key.wordPath);
     this.entries.set(key.wordPath, entry);
-    return entry.finalNoteHtml;
+    return entry;
   }
 
-  set(key: SyncRenderCacheKey, finalNoteHtml: string): void {
+  set(key: SyncRenderCacheKey, finalNoteHtml: string, dependencies: RenderedReferenceDependency[] = []): void {
     this.removeEntry(key.wordPath);
-    if (finalNoteHtml.length > this.maxCharacters || this.maxEntries === 0) {
+    const characters = finalNoteHtml.length + dependencies.reduce((count, entry) => count + (entry.markdown?.length ?? 0), 0);
+    if (characters > this.maxCharacters || this.maxEntries === 0) {
       return;
     }
 
     this.entries.set(key.wordPath, {
       key: { ...key },
       finalNoteHtml,
+      dependencies,
+      characters,
     });
-    this.totalCharacters += finalNoteHtml.length;
+    this.totalCharacters += characters;
     this.evictOverLimits();
+  }
+
+  getEntriesReferencing(path: string): SyncRenderCacheEntry[] {
+    return [...this.entries.values()].filter((entry) => entry.dependencies.some((dependency) => dependency.path === path));
   }
 
   invalidateWord(path: string): void {
@@ -123,7 +137,7 @@ export class SyncRenderCache {
       return;
     }
     this.entries.delete(path);
-    this.totalCharacters -= entry.finalNoteHtml.length;
+    this.totalCharacters -= entry.characters;
   }
 
   private evictOverLimits(): void {
