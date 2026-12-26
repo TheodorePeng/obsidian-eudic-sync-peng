@@ -3087,6 +3087,30 @@ function extractReferenceMarkdownByBlockId(markdown, blockId) {
   }
   return null;
 }
+function extractProfileLine(markdown, blockId) {
+  const paragraph = extractReferenceMarkdownByBlockId(markdown, blockId);
+  if (!paragraph || /\n|!\[\[|^\s*(?:[#>`~]|[-*+]\s)/.test(paragraph)) return null;
+  const lines = stripYamlFrontmatter(normalizeMarkdown2(markdown)).split("\n");
+  let inProfile = false;
+  for (const line of lines) {
+    if (/^#\s/.test(line)) inProfile = /^#\s+Profile\s*$/.test(line);
+    if (inProfile && stripInlineBlockAnchor(line, blockId) === paragraph) return paragraph;
+  }
+  return null;
+}
+async function resolveMorphologyProfile(app, scope, sourcePath, target, context) {
+  const { linkpath, blockId } = parseReferenceEmbedTarget(target);
+  const expectedPath = linkpath.endsWith(".md") ? linkpath : linkpath + ".md";
+  const file = blockId?.startsWith("profile-") && linkpath && scope.isReferencePath(expectedPath) ? app.vault.getFileByPath(expectedPath) : null;
+  const root = !!file && getReferenceType(app.metadataCache.getFileCache(file)?.frontmatter ?? {}) === "root";
+  let markdown = null;
+  if (root && blockId) {
+    const read = context.files?.get(file.path) ?? app.vault.cachedRead(file);
+    context.files?.set(file.path, read);
+    markdown = extractProfileLine(await read, blockId);
+  }
+  return { sourcePath, target, path: file?.path ?? null, markdown, structured: root, profile: true };
+}
 async function resolveRenderedReference(app, pathScope, sourcePath, rawTarget, context) {
   const { linkpath, blockId } = parseReferenceEmbedTarget(rawTarget);
   let path = linkpath ? resolveManagedReferencePath(app, pathScope, sourcePath, linkpath) : blockId && pathScope.isReferencePath(sourcePath) ? sourcePath : null;
@@ -3129,7 +3153,8 @@ async function resolveRenderedReference(app, pathScope, sourcePath, rawTarget, c
 async function renderedReferencesAreCurrent(app, pathScope, dependencies) {
   const context = { forSync: true, files: /* @__PURE__ */ new Map() };
   for (const dependency of dependencies) {
-    const current = await resolveRenderedReference(app, pathScope, dependency.sourcePath, dependency.target, context);
+    const resolve = dependency.profile ? resolveMorphologyProfile : resolveRenderedReference;
+    const current = await resolve(app, pathScope, dependency.sourcePath, dependency.target, context);
     if (current.path !== dependency.path || current.markdown !== dependency.markdown || current.structured !== dependency.structured) {
       return false;
     }
@@ -3181,12 +3206,36 @@ async function expandManagedReferenceEmbedsInMarkdownSegments(app, pathScope, ma
   const normalizedMarkdown = normalizeMarkdown2(markdown);
   const output = [];
   const literals = findLiteralEmbedRanges(normalizedMarkdown);
+  const morphologyRanges = context.morphologyBody ? [] : findEudicBlockMatches(normalizedMarkdown).filter((block) => block.kind === MORPHOLOGY_BLOCK_KIND);
+  const rootFieldOffsets = /* @__PURE__ */ new Set();
+  let lineOffset = 0;
+  normalizedMarkdown.split("\n").forEach((line, lineIndex) => {
+    if (/^Root:[ \t]+/.test(line) && (context.morphologyBody || morphologyRanges.some(
+      (block) => lineIndex > block.openingLine && lineIndex < block.closingLine
+    ))) rootFieldOffsets.add(lineOffset);
+    lineOffset += line.length + 1;
+  });
   let cursor = 0;
   for (const match of normalizedMarkdown.matchAll(EMBED_PATTERN2)) {
     const index = match.index ?? 0;
     if (literals.some((range) => index >= range.start && index < range.end)) continue;
     const rawTarget = match[1] ?? "";
     const { blockId } = parseReferenceEmbedTarget(rawTarget);
+    const atRootField = rootFieldOffsets.has(normalizedMarkdown.lastIndexOf("\n", index - 1) + 1);
+    if (atRootField && blockId?.startsWith("profile-")) {
+      const dependency2 = await resolveMorphologyProfile(app, pathScope, sourcePath, rawTarget, context);
+      context.dependencies?.push(dependency2);
+      if (!dependency2.markdown && context.forSync) {
+        throw new Error(`Cannot expand Morph. Profile ![[${rawTarget}]] in ${sourcePath}. Check the Root Entry path and unique Profile anchor.`);
+      }
+      let value = dependency2.markdown ?? `[Unavailable Profile: ${rawTarget}]`;
+      if (/^[ \t]*[;；]/.test(normalizedMarkdown.slice(index + match[0].length))) {
+        value = value.replace(/[;；]\s*$/, "");
+      }
+      pushSegment(output, { markdown: normalizedMarkdown.slice(cursor, index) + value, sourcePath, embeddedFromPath });
+      cursor = index + match[0].length;
+      continue;
+    }
     const namedCog = blockId?.startsWith("cog-") === true;
     const dependency = await resolveRenderedReference(app, pathScope, sourcePath, rawTarget, context);
     context.dependencies?.push(dependency);
@@ -3311,7 +3360,15 @@ async function transformRegularMarkdownForEudicRender(app, pathScope, markdown, 
   return transformedMarkdownSegments.join("");
 }
 async function transformEudicBlockForRender(app, pathScope, kind, body, sourcePath, semanticOptions, authoredGapMarkerId, context) {
-  const bodySegments = await expandReferenceSegments(app, pathScope, body, sourcePath, void 0, authoredGapMarkerId, context);
+  const bodySegments = await expandReferenceSegments(
+    app,
+    pathScope,
+    body,
+    sourcePath,
+    void 0,
+    authoredGapMarkerId,
+    kind === MORPHOLOGY_BLOCK_KIND ? { ...context, morphologyBody: true } : context
+  );
   const transformedBodySegments = [];
   for (const segment of bodySegments) {
     const resolvedOptions = await resolveSemanticOptions(semanticOptions, segment.sourcePath, segment.embeddedFromPath);
@@ -4291,11 +4348,52 @@ function arrangeSharedCog(markdown, rootPath, cogId, resolveCog) {
   if (/\n$/.test(markdown) || !markdown) planned.push("");
   return { markdown: joinLines(planned, markdown), added, duplicates };
 }
-function putMorphology(markdown, word, source, sourceBlock) {
+async function compareMorphology(app, scope, left, leftPath, right, rightPath) {
+  const dependencies = [];
+  for (const [body, path] of [[left, leftPath], [right, rightPath]]) {
+    if (body.includes("#^profile-")) {
+      await expandManagedReferenceEmbedsInMarkdownSegments(
+        app,
+        scope,
+        body,
+        path,
+        void 0,
+        0,
+        void 0,
+        void 0,
+        { forSync: true, morphologyBody: true, dependencies }
+      );
+    }
+  }
+  if (left === right) return true;
+  const profiles = dependencies.filter((dependency) => dependency.profile);
+  if (!profiles.length) return false;
+  const clean = (value) => value.trim().replace(/[;；]$/, "").trim();
+  const canonical = (body) => body.replace(/^Root:[ \t]+(.+)$/gm, (_, field) => {
+    const parts = field.match(/(?:!\[\[[^\]\n]+\]\]|[^;；])+|[;；]/g) ?? [];
+    return "Root: " + parts.filter((part) => !/^[;；]$/.test(part) && part.trim()).map((part) => {
+      const value = clean(part);
+      const targets = /* @__PURE__ */ new Set();
+      for (const profile of profiles) {
+        const { blockId } = parseReferenceEmbedTarget(profile.target);
+        const target = `${profile.path}#^${blockId}`;
+        const definition = clean(profile.markdown ?? "");
+        const match = definition.match(/^(.+?)\s*=\s*(.+)$/);
+        const variant = value.match(/^(.+?)\s*=\s*(.+)$/);
+        if (value === `![[${profile.target}]]` || value === definition || match && variant && match[2] === variant[2] && match[1].split(/[,，]/).some((form) => form.trim() === variant[1])) {
+          targets.add(target);
+        }
+      }
+      return targets.size === 1 ? [...targets][0] : value;
+    }).join("\uFF1B");
+  });
+  return canonical(left) === canonical(right);
+}
+function putMorphology(markdown, word, source, equivalent) {
   const lines = splitLines2(markdown);
   const blocks = morphologyBlocks(markdown);
   const matches = blocks.filter((block) => wordKey(headword(block.body)) === wordKey(word));
-  if (blocks.length > 1 || blocks.length === 1 && (matches.length !== 1 || matches[0]?.body !== sourceBlock.body)) {
+  if (blocks.length > 1 || blocks.length === 1 && (matches.length !== 1 || !equivalent)) {
     throw new Error("The Word Entry already has a different or ambiguous Morph. block.");
   }
   const existing = matches[0];
@@ -4406,7 +4504,9 @@ async function planRootReconcile(app, scope, root, wordFiles) {
       const source = sources[0];
       let migration;
       if (source) {
-        migration = putMorphology(before, word, blockMarkdown(lines, source), source);
+        const existing = morphologyBlocks(before)[0];
+        const equivalent = await compareMorphology(app, scope, source.body, root.path, existing?.body ?? source.body, file.path);
+        migration = putMorphology(before, word, blockMarkdown(lines, source), equivalent);
         after = migration.markdown;
       }
       const arranged = arrangeSharedCog(after, root.path, cogId, (linkpath) => {
@@ -4417,7 +4517,7 @@ async function planRootReconcile(app, scope, root, wordFiles) {
       });
       if (source && migration) {
         const expected = extractReferenceMarkdownByBlockId(arranged.markdown, migration.id);
-        if (!expected || morphologyBlocks(expected)[0]?.body !== source.body) {
+        if (!expected || morphologyBlocks(expected)[0]?.body !== (migration.reused ? morphologyBlocks(before)[0]?.body : source.body)) {
           throw new Error(`The planned Morph. could not be verified at ^${migration.id}.`);
         }
         replacements.push({ block: source, text: embed(file.path, migration.id) });
@@ -10510,14 +10610,35 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
       ctx.addChild(child);
       const currentWord = this.getActiveWordFileForSemanticPreview();
       const semanticOptions = await this.getSemanticBlockTransformOptionsForSourcePath(ctx.sourcePath, currentWord);
-      const markdown = openingFence.kind === "Cog." && this.pathScope.isReferencePath(ctx.sourcePath) && source.includes("![[") ? await transformEudicBlockForRender(this.app, this.pathScope, openingFence.kind, source, ctx.sourcePath, semanticOptions) : renderEudicBlockToMarkdown(openingFence.kind, source, semanticOptions);
-      await import_obsidian18.MarkdownRenderer.render(
-        this.app,
-        markdown,
-        el,
-        ctx.sourcePath,
-        child
-      );
+      const kind = openingFence.kind;
+      const isMorphology = kind === MORPHOLOGY_BLOCK_KIND && source.includes("![[");
+      const expand = isMorphology || kind === "Cog." && this.pathScope.isReferencePath(ctx.sourcePath) && source.includes("![[");
+      const dependencies = [];
+      const renderMarkdown = () => expand ? transformEudicBlockForRender(this.app, this.pathScope, kind, source, ctx.sourcePath, semanticOptions, void 0, { dependencies }) : Promise.resolve(renderEudicBlockToMarkdown(kind, source, semanticOptions));
+      await import_obsidian18.MarkdownRenderer.render(this.app, await renderMarkdown(), el, ctx.sourcePath, child);
+      if (isMorphology) {
+        const targets = new Set(dependencies.filter((dependency) => dependency.profile).map(
+          (dependency) => dependency.path ?? dependency.target.split("#")[0]?.replace(/(?:\.md)?$/, ".md")
+        ));
+        let generation = 0;
+        child.register(() => {
+          generation++;
+        });
+        const refresh = (file, oldPath) => {
+          if (!targets.has(file.path) && !(oldPath && targets.has(oldPath))) return;
+          const revision = ++generation;
+          dependencies.length = 0;
+          void renderMarkdown().then(async (markdown) => {
+            const next = document.createElement("div");
+            await import_obsidian18.MarkdownRenderer.render(this.app, markdown, next, ctx.sourcePath, child);
+            if (revision === generation) el.replaceChildren(...Array.from(next.childNodes));
+          }).catch((error) => console.error("Eudic Sync: could not refresh Morph. preview", error));
+        };
+        child.registerEvent(this.app.vault.on("modify", refresh));
+        child.registerEvent(this.app.vault.on("delete", refresh));
+        child.registerEvent(this.app.vault.on("rename", refresh));
+        child.registerEvent(this.app.metadataCache.on("changed", refresh));
+      }
     });
   }
   renderInvalidEudicBlockPreview(el, text) {
