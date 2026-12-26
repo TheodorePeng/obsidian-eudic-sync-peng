@@ -1,4 +1,5 @@
 import { App, Component, MarkdownRenderer, TFile } from "obsidian";
+import { MORPHOLOGY_BLOCK_KIND } from "./constants";
 import { annotateAuthoredBlankLines } from "./authored-blank-lines";
 import {
   isClosingEudicBlockFenceLine,
@@ -124,7 +125,8 @@ export async function transformEudicBlockForRender(
   authoredGapMarkerId?: string,
   context?: ReferenceRenderContext,
 ): Promise<string> {
-  const bodySegments = await expandReferenceSegments(app, pathScope, body, sourcePath, undefined, authoredGapMarkerId, context);
+  const bodySegments = await expandReferenceSegments(app, pathScope, body, sourcePath, undefined, authoredGapMarkerId,
+    kind === MORPHOLOGY_BLOCK_KIND ? { ...context, morphologyBody: true } : context);
   const transformedBodySegments: string[] = [];
 
   for (const segment of bodySegments) {

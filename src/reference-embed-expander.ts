@@ -1,7 +1,7 @@
 import type { App } from "obsidian";
 import { getReferenceType } from "./reference-properties";
 import { MORPHOLOGY_BLOCK_KIND } from "./constants";
-import { isClosingEudicBlockFenceLine, parseEudicBlockFenceLine } from "./eudic-block";
+import { findEudicBlockMatches, isClosingEudicBlockFenceLine, parseEudicBlockFenceLine } from "./eudic-block";
 import { annotateAuthoredBlankLines } from "./authored-blank-lines";
 import type { PathScope } from "./path-scope";
 import { resolveManagedReferencePath } from "./reference-links";
@@ -27,12 +27,14 @@ export interface RenderedReferenceDependency {
   path: string | null;
   markdown: string | null;
   structured: boolean;
+  profile?: true;
 }
 
 export interface ReferenceRenderContext {
   dependencies?: RenderedReferenceDependency[];
   forSync?: boolean;
   insideSharedCog?: boolean;
+  morphologyBody?: boolean;
   files?: Map<string, Promise<string>>;
 }
 
@@ -201,6 +203,36 @@ export function extractReferenceMarkdownByBlockId(markdown: string, blockId: str
   return null;
 }
 
+function extractProfileLine(markdown: string, blockId: string): string | null {
+  const paragraph = extractReferenceMarkdownByBlockId(markdown, blockId);
+  if (!paragraph || /\n|!\[\[|^\s*(?:[#>`~]|[-*+]\s)/.test(paragraph)) return null;
+  const lines = stripYamlFrontmatter(normalizeMarkdown(markdown)).split("\n");
+  let inProfile = false;
+  for (const line of lines) {
+    if (/^#\s/.test(line)) inProfile = /^#\s+Profile\s*$/.test(line);
+    if (inProfile && stripInlineBlockAnchor(line, blockId) === paragraph) return paragraph;
+  }
+  return null;
+}
+
+async function resolveMorphologyProfile(
+  app: App, scope: PathScope, sourcePath: string, target: string, context: ReferenceRenderContext,
+): Promise<RenderedReferenceDependency> {
+  const { linkpath, blockId } = parseReferenceEmbedTarget(target);
+  const expectedPath = linkpath.endsWith(".md") ? linkpath : linkpath + ".md";
+  const file = blockId?.startsWith("profile-") && linkpath && scope.isReferencePath(expectedPath)
+    ? app.vault.getFileByPath(expectedPath)
+    : null;
+  const root = !!file && getReferenceType(app.metadataCache.getFileCache(file)?.frontmatter ?? {}) === "root";
+  let markdown: string | null = null;
+  if (root && blockId) {
+    const read = context.files?.get(file.path) ?? app.vault.cachedRead(file);
+    context.files?.set(file.path, read);
+    markdown = extractProfileLine(await read, blockId);
+  }
+  return { sourcePath, target, path: file?.path ?? null, markdown, structured: root, profile: true };
+}
+
 async function resolveRenderedReference(
   app: App,
   pathScope: PathScope,
@@ -262,7 +294,8 @@ export async function renderedReferencesAreCurrent(
 ): Promise<boolean> {
   const context: ReferenceRenderContext = { forSync: true, files: new Map() };
   for (const dependency of dependencies) {
-    const current = await resolveRenderedReference(app, pathScope, dependency.sourcePath, dependency.target, context);
+    const resolve = dependency.profile ? resolveMorphologyProfile : resolveRenderedReference;
+    const current = await resolve(app, pathScope, dependency.sourcePath, dependency.target, context);
     if (current.path !== dependency.path || current.markdown !== dependency.markdown || current.structured !== dependency.structured) {
       return false;
     }
@@ -330,6 +363,16 @@ export async function expandManagedReferenceEmbedsInMarkdownSegments(
   const normalizedMarkdown = normalizeMarkdown(markdown);
   const output: ExpandedReferenceMarkdownSegment[] = [];
   const literals = findLiteralEmbedRanges(normalizedMarkdown);
+  const morphologyRanges = context.morphologyBody ? [] : findEudicBlockMatches(normalizedMarkdown)
+    .filter((block) => block.kind === MORPHOLOGY_BLOCK_KIND);
+  const rootFieldOffsets = new Set<number>();
+  let lineOffset = 0;
+  normalizedMarkdown.split("\n").forEach((line, lineIndex) => {
+    if (/^Root:[ \t]+/.test(line) && (context.morphologyBody || morphologyRanges.some(
+      (block) => lineIndex > block.openingLine && lineIndex < block.closingLine,
+    ))) rootFieldOffsets.add(lineOffset);
+    lineOffset += line.length + 1;
+  });
   let cursor = 0;
 
   for (const match of normalizedMarkdown.matchAll(EMBED_PATTERN)) {
@@ -337,6 +380,21 @@ export async function expandManagedReferenceEmbedsInMarkdownSegments(
     if (literals.some((range) => index >= range.start && index < range.end)) continue;
     const rawTarget = match[1] ?? "";
     const { blockId } = parseReferenceEmbedTarget(rawTarget);
+    const atRootField = rootFieldOffsets.has(normalizedMarkdown.lastIndexOf("\n", index - 1) + 1);
+    if (atRootField && blockId?.startsWith("profile-")) {
+      const dependency = await resolveMorphologyProfile(app, pathScope, sourcePath, rawTarget, context);
+      context.dependencies?.push(dependency);
+      if (!dependency.markdown && context.forSync) {
+        throw new Error(`Cannot expand Morph. Profile ![[${rawTarget}]] in ${sourcePath}. Check the Root Entry path and unique Profile anchor.`);
+      }
+      let value = dependency.markdown ?? `[Unavailable Profile: ${rawTarget}]`;
+      if (/^[ \t]*[;；]/.test(normalizedMarkdown.slice(index + match[0].length))) {
+        value = value.replace(/[;；]\s*$/, "");
+      }
+      pushSegment(output, { markdown: normalizedMarkdown.slice(cursor, index) + value, sourcePath, embeddedFromPath });
+      cursor = index + match[0].length;
+      continue;
+    }
     const namedCog = blockId?.startsWith("cog-") === true;
     const dependency = await resolveRenderedReference(app, pathScope, sourcePath, rawTarget, context);
     context.dependencies?.push(dependency);

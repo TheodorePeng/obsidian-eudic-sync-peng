@@ -13,7 +13,7 @@ import {
 import { createAutoBoldMarkersExtension } from "./auto-bold-markers-extension";
 import { forEachIsolated } from "./batch-file-runner";
 import { EudicSyncCommandController } from "./command-controller";
-import { DEFAULT_SETTINGS, FRONTMATTER_KEYS, NOTE_OUTPUT_FORMAT_VERSION, PLUGIN_NAME, SUPPRESSED_WRITE_TTL_MS } from "./constants";
+import { DEFAULT_SETTINGS, FRONTMATTER_KEYS, MORPHOLOGY_BLOCK_KIND, NOTE_OUTPUT_FORMAT_VERSION, PLUGIN_NAME, SUPPRESSED_WRITE_TTL_MS } from "./constants";
 import {
   confirmEudicAction,
   confirmDeleteEudicNote,
@@ -41,6 +41,7 @@ import { waitForCachedFrontmatterString } from "./frontmatter-cache-settle";
 import { ManagedFileRegistry } from "./managed-file-registry";
 import { ManagedIndexCoordinator, type ManagedIndexDiagnostics } from "./managed-index-coordinator";
 import { getFrontmatter, readNullableString } from "./note-metadata";
+import type { RenderedReferenceDependency } from "./reference-embed-expander";
 import { transformEudicBlockForRender } from "./html-renderer";
 import { prepareWordOutputMarkdown } from "./word-output";
 import { PathScope } from "./path-scope";
@@ -568,16 +569,35 @@ export default class EudicSyncPlugin extends Plugin {
       ctx.addChild(child);
       const currentWord = this.getActiveWordFileForSemanticPreview();
       const semanticOptions = await this.getSemanticBlockTransformOptionsForSourcePath(ctx.sourcePath, currentWord);
-      const markdown = openingFence.kind === "Cog." && this.pathScope.isReferencePath(ctx.sourcePath) && source.includes("![[")
-        ? await transformEudicBlockForRender(this.app, this.pathScope, openingFence.kind, source, ctx.sourcePath, semanticOptions)
-        : renderEudicBlockToMarkdown(openingFence.kind, source, semanticOptions);
-      await MarkdownRenderer.render(
-        this.app,
-        markdown,
-        el,
-        ctx.sourcePath,
-        child,
-      );
+      const kind = openingFence.kind;
+      const isMorphology = kind === MORPHOLOGY_BLOCK_KIND && source.includes("![[");
+      const expand = isMorphology || (kind === "Cog." && this.pathScope.isReferencePath(ctx.sourcePath) && source.includes("![["));
+      const dependencies: RenderedReferenceDependency[] = [];
+      const renderMarkdown = () => expand
+        ? transformEudicBlockForRender(this.app, this.pathScope, kind, source, ctx.sourcePath, semanticOptions, undefined, { dependencies })
+        : Promise.resolve(renderEudicBlockToMarkdown(kind, source, semanticOptions));
+      await MarkdownRenderer.render(this.app, await renderMarkdown(), el, ctx.sourcePath, child);
+      if (isMorphology) {
+        const targets = new Set(dependencies.filter((dependency) => dependency.profile).map(
+          (dependency) => dependency.path ?? dependency.target.split("#")[0]?.replace(/(?:\.md)?$/, ".md"),
+        ));
+        let generation = 0;
+        child.register(() => { generation++; });
+        const refresh = (file: TAbstractFile, oldPath?: string) => {
+          if (!targets.has(file.path) && !(oldPath && targets.has(oldPath))) return;
+          const revision = ++generation;
+          dependencies.length = 0;
+          void renderMarkdown().then(async (markdown) => {
+            const next = document.createElement("div");
+            await MarkdownRenderer.render(this.app, markdown, next, ctx.sourcePath, child);
+            if (revision === generation) el.replaceChildren(...Array.from(next.childNodes));
+          }).catch((error) => console.error("Eudic Sync: could not refresh Morph. preview", error));
+        };
+        child.registerEvent(this.app.vault.on("modify", refresh));
+        child.registerEvent(this.app.vault.on("delete", refresh));
+        child.registerEvent(this.app.vault.on("rename", refresh));
+        child.registerEvent(this.app.metadataCache.on("changed", refresh));
+      }
     });
   }
 

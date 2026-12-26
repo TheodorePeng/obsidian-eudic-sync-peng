@@ -3,7 +3,7 @@ import { MORPHOLOGY_BLOCK_KIND } from "./constants";
 import { findEudicBlockMatches, isClosingEudicBlockFenceLine, type EudicBlockMatch } from "./eudic-block";
 import { getConfiguredWord, getFrontmatter, getNormalizedAliases } from "./note-metadata";
 import type { PathScope } from "./path-scope";
-import { extractReferenceMarkdownByBlockId, parseReferenceEmbedTarget } from "./reference-embed-expander";
+import { expandManagedReferenceEmbedsInMarkdownSegments, extractReferenceMarkdownByBlockId, parseReferenceEmbedTarget, type RenderedReferenceDependency } from "./reference-embed-expander";
 import { resolveManagedReferencePath } from "./reference-links";
 import { getReferenceType } from "./reference-properties";
 
@@ -194,17 +194,55 @@ function arrangeSharedCog(
   return { markdown: joinLines(planned, markdown), added, duplicates };
 }
 
+async function compareMorphology(
+  app: App, scope: PathScope, left: string, leftPath: string, right: string, rightPath: string,
+): Promise<boolean> {
+  const dependencies: RenderedReferenceDependency[] = [];
+  for (const [body, path] of [[left, leftPath], [right, rightPath]] as const) {
+    if (body.includes("#^profile-")) {
+      await expandManagedReferenceEmbedsInMarkdownSegments(app, scope, body, path, undefined, 0, undefined, undefined,
+        { forSync: true, morphologyBody: true, dependencies });
+    }
+  }
+  if (left === right) return true;
+  const profiles = dependencies.filter((dependency) => dependency.profile);
+  if (!profiles.length) return false;
+  const clean = (value: string) => value.trim().replace(/[;；]$/, "").trim();
+  const canonical = (body: string) => body.replace(/^Root:[ \t]+(.+)$/gm, (_, field: string) => {
+    // Keep semicolons in the wiki target intact. Match literal components only
+    // when their gloss and variant agree with exactly one referenced Profile.
+    const parts = field.match(/(?:!\[\[[^\]\n]+\]\]|[^;；])+|[;；]/g) ?? [];
+    return "Root: " + parts.filter((part) => !/^[;；]$/.test(part) && part.trim()).map((part) => {
+      const value = clean(part);
+      const targets = new Set<string>();
+      for (const profile of profiles) {
+        const { blockId } = parseReferenceEmbedTarget(profile.target);
+        const target = `${profile.path}#^${blockId}`;
+        const definition = clean(profile.markdown ?? "");
+        const match = definition.match(/^(.+?)\s*=\s*(.+)$/);
+        const variant = value.match(/^(.+?)\s*=\s*(.+)$/);
+        if (value === `![[${profile.target}]]` || value === definition || (match && variant
+          && match[2] === variant[2] && match[1]!.split(/[,，]/).some((form) => form.trim() === variant[1]))) {
+          targets.add(target);
+        }
+      }
+      return targets.size === 1 ? [...targets][0] : value;
+    }).join("；");
+  });
+  return canonical(left) === canonical(right);
+}
+
 function putMorphology(
   markdown: string,
   word: string,
   source: string,
-  sourceBlock: EudicBlockMatch,
+  equivalent: boolean,
 ): { markdown: string; id: string; reused: boolean } {
   const lines = splitLines(markdown);
   const blocks = morphologyBlocks(markdown);
   const matches = blocks.filter((block) => wordKey(headword(block.body)) === wordKey(word));
   if (blocks.length > 1 || (blocks.length === 1 &&
-      (matches.length !== 1 || matches[0]?.body !== sourceBlock.body))) {
+      (matches.length !== 1 || !equivalent))) {
     throw new Error("The Word Entry already has a different or ambiguous Morph. block.");
   }
   const existing = matches[0];
@@ -322,7 +360,9 @@ export async function planRootReconcile(
       const source = sources[0];
       let migration: ReturnType<typeof putMorphology> | undefined;
       if (source) {
-        migration = putMorphology(before, word, blockMarkdown(lines, source), source);
+        const existing = morphologyBlocks(before)[0];
+        const equivalent = await compareMorphology(app, scope, source.body, root.path, existing?.body ?? source.body, file.path);
+        migration = putMorphology(before, word, blockMarkdown(lines, source), equivalent);
         after = migration.markdown;
       }
 
@@ -335,7 +375,7 @@ export async function planRootReconcile(
 
       if (source && migration) {
         const expected = extractReferenceMarkdownByBlockId(arranged.markdown, migration.id);
-        if (!expected || morphologyBlocks(expected)[0]?.body !== source.body) {
+        if (!expected || morphologyBlocks(expected)[0]?.body !== (migration.reused ? morphologyBlocks(before)[0]?.body : source.body)) {
           throw new Error(`The planned Morph. could not be verified at ^${migration.id}.`);
         }
         replacements.push({ block: source, text: embed(file.path, migration.id) });

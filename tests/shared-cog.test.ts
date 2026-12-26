@@ -180,6 +180,40 @@ try {
   const result = await service.syncWord(files.get(word)!);
   assert.equal(result.uploaded, false);
   assert.match(result.error ?? "", /profile-merg-mers/);
+  // Isolate Morph. dependencies from shared Cog. dependencies.
+  const mit = "Vocabulary/References/Roots/-mit-, -miss-.md";
+  addFile(mit);
+  const mitProfile = "# Profile\n\n-mit-, -miss- = to send 发送； ^profile-mit-miss\n\n# Cognates\n\nUnrelated material.\n";
+  const target = "![[Vocabulary/References/Roots/-mit-, -miss-#^profile-mit-miss]]";
+  const linked = block("Morph.", "emerge\nRoot: -manu- = hand 手；" + target + "；" + target + "\nMnemonic: fixture", "morph-emerge");
+  data.set(mit, mitProfile);
+  data.set(word, "Short meaning.\n\n" + linked);
+  const profileSync = await getPrepared();
+  assert.match(profileSync.finalNoteHtml, /-manu- = hand 手；-mit-, -miss- = to send 发送；-mit-, -miss- = to send 发送；/);
+  assert.doesNotMatch(profileSync.finalNoteHtml, /Unrelated|profile-mit|！|；；/);
+  data.set(mit, mitProfile.replace("Unrelated material.", "Only Cognates changed"));
+  assert.deepEqual(await service.invalidateChangedReferenceBlocks(mit), { changed: [], unchanged: [word] });
+  data.set(mit, mitProfile.replace("to send", "to dispatch"));
+  await assert.rejects(service.commitPreparedWordSync(profileSync), /Reference content changed/);
+  assert.deepEqual(await service.invalidateChangedReferenceBlocks(mit), { changed: [word], unchanged: [] });
+  assert.match((await getPrepared()).finalNoteHtml, /to dispatch/);
+  for (const invalid of [
+    mitProfile.replace("^profile-mit-miss", "^other"),
+    mitProfile + "\nDuplicate ^profile-mit-miss",
+    mitProfile.replace("to send 发送；", target),
+    mitProfile.replace("# Profile", "# Other"),
+  ]) {
+    data.set(mit, invalid);
+    await assert.rejects(getPrepared(), /Cannot expand Morph. Profile/);
+    assert.match(await render(linked, word, {}), /Unavailable Profile/);
+    settings.includeMorphologyInEudicNotes = false;
+    assert.doesNotMatch((await getPrepared()).finalNoteHtml, /fixture|profile-mit/);
+    settings.includeMorphologyInEudicNotes = true;
+  }
+  data.set(mit, mitProfile);
+  await assert.rejects(render(target, word, { forSync: true }), /Embed a shared Cog/);
+  await assert.rejects(render(block("Morph.", "emerge\nMnemonic: " + target), word, { forSync: true }), /Embed a shared Cog/);
+  assert.match(await render(morphEmbed, root, {}), /to send/);
   assert.equal(uploads, 0);
 } finally {
   MarkdownRenderer.render = originalRenderer;

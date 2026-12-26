@@ -43,6 +43,7 @@ const app = {
   },
   vault: {
     read: async (file: TFile) => data.get(file.path),
+    cachedRead: async (file: TFile) => data.get(file.path),
     getFileByPath: (path: string) => files.get(path) ?? null,
     getMarkdownFiles: () => [...files.values()],
   },
@@ -128,3 +129,17 @@ const duplicateHead = add("Vocabulary/Words/another-a.md", "Another note.\n", { 
 const ambiguous = await preview();
 assert.match(ambiguous.conflicts.join("\n"), /a · Ambiguous/);
 assert.equal(data.get(duplicateHead.path), "Another note.\n");
+
+files.delete(duplicateHead.path);
+
+const profileLink = "![[Vocabulary/References/Roots/-test-#^profile-test]]";
+const literalA = block("Morph.", "a\nRoot: -other- = hand；-test- = example；\nMnemonic: kept");
+data.set(rootPath, source.replace("Test ^profile-test", "-test-, -tist- = example； ^profile-test")
+  .replace("a\nRoot: -test-", "a\nRoot: -other- = hand；" + profileLink + "；\nMnemonic: kept"));
+data.set(aPath, literalA + "\n\n^morph-a\n");
+const equivalent = await preview();
+assert.equal(equivalent.reusedMorph, 3);
+assert.match(equivalent.words.find((note) => note.path === aPath)!.after, /Root: -other- = hand；-test- = example；/);
+assert.match(equivalent.root.after, /!\[\[Vocabulary\/Words\/a#\^morph-a\]\]/);
+data.set(aPath, literalA.replace("Mnemonic: kept", "Mnemonic: different") + "\n\n^morph-a\n");
+assert.match((await preview()).conflicts.join("\n"), /different or ambiguous Morph/);
