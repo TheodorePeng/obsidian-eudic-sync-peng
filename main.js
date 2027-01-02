@@ -33,7 +33,7 @@ __export(main_exports, {
   default: () => EudicSyncPlugin
 });
 module.exports = __toCommonJS(main_exports);
-var import_obsidian18 = require("obsidian");
+var import_obsidian19 = require("obsidian");
 
 // src/auto-bold-markers-extension.ts
 var import_view = require("@codemirror/view");
@@ -92,6 +92,7 @@ var DEFAULT_SETTINGS = {
   semanticBlockKindPresets: [...DEFAULT_SEMANTIC_BLOCK_KIND_PRESETS],
   enableAutoExtractPendingReferencesOnSave: false,
   enableAutoSyncWordOnLeave: false,
+  notifyNewWordRootMatches: true,
   referenceMetadataWriteMode: "auto",
   enableHeaderSyncButton: true,
   enableStatusBarSyncButton: true
@@ -1031,6 +1032,10 @@ function getFrontmatter(app, file) {
     return {};
   }
   return frontmatter;
+}
+function isWordSyncExplicitlyDisabled(app, file) {
+  const frontmatter = getFrontmatter(app, file);
+  return isWordSyncDisabledFrontmatter(frontmatter);
 }
 function isWordSyncDisabledFrontmatter(frontmatter) {
   const syncEnabled = frontmatter[FRONTMATTER_KEYS.syncEudicEnabled];
@@ -4266,14 +4271,167 @@ function readRootStructure(markdown) {
     if (!/^(?:family|deriv)-/.test(blockId) || !/^\s*[-*+]\s+/.test(target)) {
       throw new Error(`Expected a derivation list item at ^${blockId}.`);
     }
-    for (const term of target.trim().replace(/^[-*+]\s+/, "").split("\u2192")) {
-      const word = term.trim().replace(/^[*_]+/, "").replace(/([\p{L}\p{M}\p{N}])[*_]+(?=\s|$)/u, "$1").match(WORD)?.[0];
-      if (!word) throw new Error(`Cannot read a word from ^${blockId}.`);
-      words.set(wordKey(word), word);
-    }
+    for (const [key, term] of chainTerms(target, blockId)) words.set(key, term.word);
   }
   if (!words.size) throw new Error("The shared Cog. contains no derivation words.");
   return { cogId, words, morphStart };
+}
+function chainTerms(line, id) {
+  const terms = /* @__PURE__ */ new Map();
+  for (const member of line.trim().replace(/^[-*+]\s+/, "").replace(/\s+\^[\w-]+$/, "").split("\u2192")) {
+    const text = member.trim();
+    const word = text.replace(/^[*_]+/, "").replace(/([\p{L}\p{M}\p{N}])[*_]+(?=\s|$)/u, "$1").match(WORD)?.[0];
+    if (!word) throw new Error(`Cannot read a word from ^${id}.`);
+    const key = wordKey(word);
+    if (terms.has(key)) throw new Error(`Duplicate word ${word} at ^${id}.`);
+    terms.set(key, { word, text });
+  }
+  return terms;
+}
+function getRootReconcileWordKeys(markdown) {
+  return [...readRootStructure(markdown).words.keys()];
+}
+function localTargets(markdown, cog) {
+  return [...cog.body.matchAll(EMBED)].map((match) => parseReferenceEmbedTarget(match[1]).blockId);
+}
+function rootProfile(markdown, cog) {
+  const ids = localTargets(markdown, cog).filter((id) => id.startsWith("profile-"));
+  const definition = ids.length === 1 ? extractReferenceMarkdownByBlockId(markdown, ids[0]) : null;
+  const profile = definition?.trim().match(/^([^=\n]+)=([^\n]+)$/);
+  if (!profile) throw new Error("The Root Entry needs one anchored Profile definition.");
+  return JSON.stringify([
+    profile[1].split(/[,，]/).map(wordKey).sort(),
+    profile[2].trim().replace(/[;；]$/, "").trim().replace(/\s+/g, " ")
+  ]);
+}
+function readFamilies(markdown, cog) {
+  const lines = splitLines2(markdown);
+  const eligible = standaloneLines(lines);
+  let heading = -1;
+  let variant = "";
+  const familyIds = new Set(localTargets(markdown, cog).filter((id) => /^(family|deriv)-/.test(id)));
+  const families = [];
+  for (let i = cog.closingLine + 1; i < lines.length; i += 1) {
+    if (!eligible[i]) continue;
+    const line = lines[i];
+    if (/^## /.test(line)) {
+      variant = line.trim();
+      heading = -1;
+    } else if (/^### /.test(line)) {
+      heading = i;
+    } else {
+      const id = line.match(/\s+\^([\w-]+)\s*$/)?.[1];
+      if (id && familyIds.has(id)) {
+        families.push({ id, line: i, heading, variant, terms: chainTerms(line, id) });
+      }
+    }
+  }
+  if (families.length !== familyIds.size) throw new Error("Root families need unique inline chain anchors.");
+  return families;
+}
+async function mergeCapturedRoot(app, scope, root, before, candidate, conflicts, blocked) {
+  const original = readRootStructure(before);
+  const incoming = readRootStructure(candidate);
+  const originalCog = findEudicBlockMatches(before).find((block) => block.kind === "Cog.");
+  const incomingCog = findEudicBlockMatches(candidate).find((block) => block.kind === "Cog.");
+  if (rootProfile(before, originalCog) !== rootProfile(candidate, incomingCog)) {
+    throw new Error("The captured Profile differs from the existing Root Entry.");
+  }
+  const families = readFamilies(before, originalCog);
+  const capturedFamilies = readFamilies(candidate, incomingCog);
+  const lines = splitLines2(before);
+  const capturedLines = splitLines2(candidate);
+  const eligible = standaloneLines(lines);
+  const existingMorph = /* @__PURE__ */ new Map();
+  const remember = (block) => {
+    const key = wordKey(headword(block.body));
+    const blocks = existingMorph.get(key) ?? [];
+    blocks.push(block);
+    existingMorph.set(key, blocks);
+  };
+  for (const block of morphologyBlocks(before)) if (block.openingLine > original.morphStart) remember(block);
+  let unresolved = false;
+  for (let i = original.morphStart + 1; i < lines.length; i += 1) {
+    if (!eligible[i]) continue;
+    const wiki = lines[i].trim().match(/^!\[\[([^\[\]]+)\]\]$/);
+    if (!wiki) continue;
+    const { linkpath, blockId } = parseReferenceEmbedTarget(wiki[1]);
+    if (!linkpath || !blockId?.startsWith("morph-")) continue;
+    const file = app.metadataCache.getFirstLinkpathDest(linkpath, root.path) ?? app.vault.getFileByPath(linkpath.endsWith(".md") ? linkpath : `${linkpath}.md`);
+    const target = file && scope.isWordPath(file.path) ? extractReferenceMarkdownByBlockId(await app.vault.read(file), blockId) : null;
+    const blocks = target ? morphologyBlocks(target) : [];
+    if (blocks.length !== 1 || !file || wordKey(getConfiguredWord(getFrontmatter(app, file), file)) !== wordKey(headword(blocks[0].body))) {
+      conflicts.push(`Unresolved or mismatched Morph. embed \xB7 ${lines[i].trim()}`);
+      unresolved = true;
+    } else remember(blocks[0]);
+  }
+  const additions = /* @__PURE__ */ new Map();
+  const newVariants = /* @__PURE__ */ new Map();
+  const addAt = (index, ...text) => {
+    const existing = additions.get(index) ?? [];
+    existing.push(...text);
+    additions.set(index, existing);
+  };
+  const capturedMorph = morphologyBlocks(candidate).filter((block) => block.openingLine > incoming.morphStart);
+  const parentByWord = /* @__PURE__ */ new Map();
+  for (const family of families) for (const key of family.terms.keys()) {
+    if (parentByWord.has(key)) blocked.add(key);
+    else parentByWord.set(key, family);
+  }
+  for (const family of capturedFamilies) {
+    const base = [...family.terms.keys()][0];
+    const existing = parentByWord.get(base);
+    const alias = families.find((old) => old.id === family.id);
+    if (existing && [...existing.terms.keys()][0] !== base || alias && alias !== existing || existing?.variant && existing.variant !== family.variant || blocked.has(base) || !existing && (family.heading < 0 || !family.variant || extractReferenceMarkdownByBlockId(before, family.id))) {
+      conflicts.push(`Family identity differs \xB7 ^${family.id}`);
+      for (const key of family.terms.keys()) blocked.add(key);
+      continue;
+    }
+    const terms = [];
+    const blocks = [];
+    for (const [key, term] of family.terms) {
+      const previous = existing?.terms.get(key);
+      const owners = parentByWord.get(key);
+      const oldMorph = existingMorph.get(key) ?? [];
+      const newMorph = capturedMorph.filter((block) => wordKey(headword(block.body)) === key);
+      let reason;
+      if (blocked.has(key) || owners && owners !== existing) reason = "ambiguous family";
+      else if (previous && previous.text !== term.text) reason = "different derivation entry";
+      else if (oldMorph.length > 1 || newMorph.length > 1) reason = "multiple Morph. blocks";
+      else if (oldMorph.length && newMorph.length && !await compareMorphology(app, scope, oldMorph[0].body, root.path, newMorph[0].body, root.path)) reason = "different Morph. content";
+      else if (unresolved && !oldMorph.length && newMorph.length && original.words.has(key)) reason = "an existing Morph. embed could not be resolved";
+      if (reason) {
+        conflicts.push(`${term.word} \xB7 ${reason}`);
+        blocked.add(key);
+        if (!existing && key === base) break;
+        continue;
+      }
+      if (!previous) terms.push(term.text);
+      if (!oldMorph.length && newMorph.length) blocks.push("", blockMarkdown(capturedLines, newMorph[0]));
+    }
+    if (existing) {
+      const line = lines[existing.line];
+      const anchorAt = line.lastIndexOf(` ^${existing.id}`);
+      if (terms.length) lines[existing.line] = line.slice(0, anchorAt).trimEnd() + ` \u2192 ${terms.join("\u2192 ")}` + line.slice(anchorAt);
+      if (blocks.length) addAt(existing.line + 1, ...blocks, "");
+    } else if (terms.length && !blocked.has(base)) {
+      const variantIndex = lines.findIndex((line, index) => index > original.morphStart && eligible[index] && line.trim() === family.variant);
+      const nextVariant = variantIndex < 0 ? -1 : lines.findIndex((line, index) => index > variantIndex && eligible[index] && /^#{1,2} /.test(line));
+      const insertAt = nextVariant < 0 ? lines.length : nextVariant;
+      const section = ["", "---", "", capturedLines[family.heading], "", `- ${terms.join("\u2192 ")} ^${family.id}`, ...blocks, ""];
+      if (variantIndex < 0) {
+        const previous = newVariants.get(family.variant) ?? ["", "---", "", family.variant, ""];
+        previous.push(...section);
+        newVariants.set(family.variant, previous);
+      } else addAt(insertAt, ...section);
+      addAt(originalCog.closingLine, `![[#^${family.id}]]`);
+    }
+  }
+  for (const section of newVariants.values()) addAt(lines.length, ...section);
+  for (const [index, text] of [...additions].sort(([a], [b]) => b - a)) lines.splice(index, 0, ...text);
+  const merged = joinLines(lines, before);
+  readRootStructure(merged);
+  return merged;
 }
 function standaloneLines(lines) {
   let fence = null;
@@ -4420,8 +4578,11 @@ function putMorphology(markdown, word, source, equivalent) {
 function noteChange(file, before, after = before) {
   return { file, path: file.path, before, after };
 }
-async function planRootReconcile(app, scope, root, wordFiles) {
-  const original = await app.vault.read(root);
+async function planRootReconcile(app, scope, root, wordFiles, options = {}) {
+  const before = await app.vault.read(root);
+  const mergeConflicts = [];
+  const blocked = /* @__PURE__ */ new Set();
+  const original = options.candidate ? await mergeCapturedRoot(app, scope, root, before, options.candidate, mergeConflicts, blocked) : before;
   const properties = original.match(/^\uFEFF?---[^\S\r\n]*\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
   const frontmatter = properties ? (0, import_obsidian7.parseYaml)(properties[1]) : {};
   if (!scope.isReferencePath(root.path) || getReferenceType(frontmatter ?? {}) !== "root") {
@@ -4448,20 +4609,21 @@ async function planRootReconcile(app, scope, root, wordFiles) {
     for (const alias of getNormalizedAliases(metadata, file)) aliases.add(wordKey(alias));
   }
   const result = {
-    root: noteChange(root, original),
+    root: noteChange(root, before, original),
     words: [],
     addedCog: 0,
     migratedMorph: 0,
     reusedMorph: 0,
     deduplicatedCog: 0,
     pending: [],
-    conflicts: []
+    conflicts: mergeConflicts
   };
   const noteReads = /* @__PURE__ */ new Map();
   const read = (file) => {
     let snapshot = noteReads.get(file);
     if (!snapshot) {
-      snapshot = app.vault.read(file);
+      const planned = options.snapshots?.get(file.path);
+      snapshot = planned === void 0 ? app.vault.read(file) : Promise.resolve(planned);
       noteReads.set(file, snapshot);
     }
     return snapshot;
@@ -4483,6 +4645,7 @@ async function planRootReconcile(app, scope, root, wordFiles) {
   }
   const replacements = [];
   for (const [key, word] of words) {
+    if (blocked.has(key)) continue;
     const candidates = identities.get(key);
     const file = candidates?.values().next().value;
     if (!file && !aliases.has(key)) {
@@ -4493,20 +4656,28 @@ async function planRootReconcile(app, scope, root, wordFiles) {
       result.conflicts.push(`${word} \xB7 Ambiguous or alias-only Word Entry`);
       continue;
     }
+    if (options.blockedPaths?.has(file.path)) {
+      result.conflicts.push(`${file.path} \xB7 incompatible Morph. proposals from multiple Root Entries`);
+      continue;
+    }
+    if (isWordSyncExplicitlyDisabled(app, file)) {
+      result.conflicts.push(`${file.path} \xB7 Word Entry is disabled`);
+      continue;
+    }
     const sources = rootMorphology.get(key) ?? [];
     if (sources.length > 1) {
       result.conflicts.push(`${file.path} \xB7 Multiple Morph. blocks in the Root Entry`);
       continue;
     }
     try {
-      const before = await read(file);
-      let after = before;
+      const before2 = await read(file);
+      let after = before2;
       const source = sources[0];
       let migration;
       if (source) {
-        const existing = morphologyBlocks(before)[0];
+        const existing = morphologyBlocks(before2)[0];
         const equivalent = await compareMorphology(app, scope, source.body, root.path, existing?.body ?? source.body, file.path);
-        migration = putMorphology(before, word, blockMarkdown(lines, source), equivalent);
+        migration = putMorphology(before2, word, blockMarkdown(lines, source), equivalent);
         after = migration.markdown;
       }
       const arranged = arrangeSharedCog(after, root.path, cogId, (linkpath) => {
@@ -4517,7 +4688,7 @@ async function planRootReconcile(app, scope, root, wordFiles) {
       });
       if (source && migration) {
         const expected = extractReferenceMarkdownByBlockId(arranged.markdown, migration.id);
-        if (!expected || morphologyBlocks(expected)[0]?.body !== (migration.reused ? morphologyBlocks(before)[0]?.body : source.body)) {
+        if (!expected || morphologyBlocks(expected)[0]?.body !== (migration.reused ? morphologyBlocks(before2)[0]?.body : source.body)) {
           throw new Error(`The planned Morph. could not be verified at ^${migration.id}.`);
         }
         replacements.push({ block: source, text: embed(file.path, migration.id) });
@@ -4526,7 +4697,7 @@ async function planRootReconcile(app, scope, root, wordFiles) {
       }
       result.addedCog += Number(arranged.added);
       result.deduplicatedCog += arranged.duplicates;
-      result.words.push(noteChange(file, before, arranged.markdown));
+      result.words.push(noteChange(file, before2, arranged.markdown));
     } catch (error) {
       result.conflicts.push(`${file.path} \xB7 ${error instanceof Error ? error.message : String(error)}`);
     }
@@ -4537,26 +4708,149 @@ async function planRootReconcile(app, scope, root, wordFiles) {
   result.root.after = joinLines(lines, original);
   return result;
 }
-async function applyRootReconcile(plan, io) {
+async function planRootReconcileBatch(app, scope, roots, wordFiles) {
+  const proposed = /* @__PURE__ */ new Map();
+  const valid = [];
+  const errors = [];
+  for (const root of roots) {
+    try {
+      const plan = await planRootReconcile(app, scope, root, wordFiles);
+      valid.push(root);
+      for (const note of plan.words) {
+        const body = morphologyBlocks(note.after)[0]?.body;
+        if (!body || body === morphologyBlocks(note.before)[0]?.body) continue;
+        const entries = proposed.get(note.path) ?? /* @__PURE__ */ new Set();
+        entries.add(body);
+        proposed.set(note.path, entries);
+      }
+    } catch (error) {
+      errors.push(`Skipped \xB7 ${root.path} \xB7 ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+  const blockedPaths = new Set([...proposed].filter(([, entries]) => entries.size > 1).map(([path]) => path));
+  const snapshots = /* @__PURE__ */ new Map();
+  const plans = [];
+  for (const root of valid) {
+    try {
+      const plan = await planRootReconcile(app, scope, root, wordFiles, { snapshots, blockedPaths });
+      for (const note of plan.words) snapshots.set(note.path, note.after);
+      plans.push(plan);
+    } catch (error) {
+      errors.push(`Skipped \xB7 ${root.path} \xB7 ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+  return { plans, errors };
+}
+async function applyRootReconcileChanges(words, roots, io) {
   const changed = [];
   try {
-    const targets = [...plan.words, plan.root];
+    const targets = [...words, ...roots];
     if (!targets.some((note) => note.before !== note.after)) return { changed };
     for (const note of targets) await io.assertCurrent(note, note.before);
-    for (const note of plan.words) {
+    for (const note of words) {
       if (note.before === note.after) continue;
       await io.write(note);
       changed.push(note);
     }
-    if (plan.root.before !== plan.root.after) {
-      for (const note of plan.words) await io.assertCurrent(note, note.after);
-      await io.write(plan.root);
-      changed.push(plan.root);
+    const changedRoots = roots.filter((note) => note.before !== note.after);
+    if (changedRoots.length) {
+      for (const note of words) await io.assertCurrent(note, note.after);
+      for (const root of changedRoots) {
+        await io.write(root);
+        changed.push(root);
+      }
     }
     return { changed };
   } catch (error) {
     return { changed, error: error instanceof Error ? error.message : String(error) };
   }
+}
+
+// src/root-opportunity-index.ts
+var RootOpportunityIndex = class {
+  constructor() {
+    this.keysByRoot = /* @__PURE__ */ new Map();
+    this.rootsByKey = /* @__PURE__ */ new Map();
+  }
+  update(file, markdown) {
+    this.remove(file.path);
+    let keys;
+    try {
+      keys = new Set(getRootReconcileWordKeys(markdown));
+    } catch {
+      return;
+    }
+    this.keysByRoot.set(file.path, keys);
+    for (const key of keys) {
+      const files = this.rootsByKey.get(key) ?? /* @__PURE__ */ new Set();
+      files.add(file);
+      this.rootsByKey.set(key, files);
+    }
+  }
+  remove(path, renamed) {
+    for (const key of this.keysByRoot.get(path) ?? []) {
+      const files = this.rootsByKey.get(key);
+      for (const file of files) if (file.path === path || file === renamed) files.delete(file);
+      if (!files.size) this.rootsByKey.delete(key);
+    }
+    this.keysByRoot.delete(path);
+  }
+  find(word) {
+    return [...this.rootsByKey.get(word.normalize("NFC").trim().toLowerCase()) ?? []];
+  }
+  clear() {
+    this.keysByRoot.clear();
+    this.rootsByKey.clear();
+  }
+};
+
+// src/root-preview-request.ts
+var import_obsidian8 = require("obsidian");
+var MAX_BYTES = 2e6;
+var MAX_AGE_SECONDS = 1800;
+async function readRootPreviewRequest(app, params) {
+  const request = params.request;
+  const adapter = app.vault.adapter;
+  if (!import_obsidian8.Platform.isDesktopApp || !(adapter instanceof import_obsidian8.FileSystemAdapter) || !/^[a-f0-9]{32}$/.test(request ?? "")) {
+    throw new Error("Invalid desktop Root Entry preview request.");
+  }
+  const fs = require("node:fs/promises");
+  const { homedir } = require("node:os");
+  const { join } = require("node:path");
+  const directory = join(homedir(), "Library", "Caches", "bubei-capture-peng", "root-preview-v1");
+  const info = await fs.lstat(directory);
+  if (!info.isDirectory() || info.uid !== process.getuid?.() || info.mode & 63) {
+    throw new Error("Root Entry preview cache is not private.");
+  }
+  const requestPath = join(directory, `${request}.json`);
+  const { constants } = require("node:fs");
+  const handle = await fs.open(requestPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  let data;
+  try {
+    const stat = await handle.stat();
+    if (!stat.isFile() || stat.uid !== info.uid || stat.mode & 63 || stat.size > MAX_BYTES) throw new Error("Invalid preview request file.");
+    data = JSON.parse(await handle.readFile("utf8"));
+  } finally {
+    await handle.close();
+  }
+  const age = Date.now() / 1e3 - data?.created;
+  if (data?.version !== 1 || typeof data.created !== "number" || age < -10 || age > MAX_AGE_SECONDS || typeof data.vault !== "string" || await fs.realpath(adapter.getBasePath()) !== data.vault || typeof data.relative !== "string" || !data.relative.endsWith(".md") || /[\\:#\[\]\x00-\x1f]/.test(data.relative) || data.relative.split("/").some((part) => !part || part === "." || part === "..") || data.candidate !== null && typeof data.candidate !== "string") {
+    throw new Error("Expired or invalid Root Entry request, or the Vault does not match.");
+  }
+  const receipt = join(directory, `${request}.ready`);
+  try {
+    await fs.lstat(receipt);
+    throw new Error("This Root Entry request has already been opened.");
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+  }
+  return {
+    relative: data.relative,
+    candidate: data.candidate ?? void 0,
+    acknowledge: async () => {
+      await fs.writeFile(receipt, "", { flag: "wx", mode: 384 });
+    }
+  };
 }
 
 // src/reference-sync.ts
@@ -4822,12 +5116,12 @@ function activateEudicBlockEditFromKeyboard(event, enterEditMode) {
 }
 
 // src/settings.ts
-var import_obsidian10 = require("obsidian");
+var import_obsidian11 = require("obsidian");
 
 // src/folder-suggest.ts
-var import_obsidian8 = require("obsidian");
+var import_obsidian9 = require("obsidian");
 function normalizeFolderPath(value) {
-  return (0, import_obsidian8.normalizePath)(value.trim()).replace(/^\/+|\/+$/g, "");
+  return (0, import_obsidian9.normalizePath)(value.trim()).replace(/^\/+|\/+$/g, "");
 }
 function uniqueOrdered(values) {
   const seen = /* @__PURE__ */ new Set();
@@ -4841,7 +5135,7 @@ function uniqueOrdered(values) {
   }
   return ordered;
 }
-var FolderInputSuggest = class extends import_obsidian8.AbstractInputSuggest {
+var FolderInputSuggest = class extends import_obsidian9.AbstractInputSuggest {
   constructor(app, textInputEl, onChoose) {
     super(app, textInputEl);
     this.onChoose = onChoose;
@@ -4849,7 +5143,7 @@ var FolderInputSuggest = class extends import_obsidian8.AbstractInputSuggest {
   getSuggestions(query) {
     const normalizedQuery = normalizeFolderPath(query).toLowerCase();
     const folderPaths = uniqueOrdered(
-      this.app.vault.getAllLoadedFiles().filter((entry) => entry instanceof import_obsidian8.TFolder).map((folder) => normalizeFolderPath(folder.path)).filter(Boolean)
+      this.app.vault.getAllLoadedFiles().filter((entry) => entry instanceof import_obsidian9.TFolder).map((folder) => normalizeFolderPath(folder.path)).filter(Boolean)
     ).sort((left, right) => left.localeCompare(right));
     if (!normalizedQuery) {
       return folderPaths;
@@ -4867,7 +5161,7 @@ var FolderInputSuggest = class extends import_obsidian8.AbstractInputSuggest {
 };
 
 // src/settings-data.ts
-var import_obsidian9 = require("obsidian");
+var import_obsidian10 = require("obsidian");
 var LEGACY_AUTO_EXTRACT_PENDING_REFERENCES_SETTING = "enableAutoExtractPendingExamplesOnSave";
 var SETTINGS_BACKUP_TYPE = "settings-backup";
 var SETTINGS_BACKUP_VERSION = 1;
@@ -4900,7 +5194,7 @@ function normalizeFolderPath2(value) {
   if (!trimmed) {
     return "";
   }
-  return (0, import_obsidian9.normalizePath)(trimmed).replace(/^\/+|\/+$/g, "");
+  return (0, import_obsidian10.normalizePath)(trimmed).replace(/^\/+|\/+$/g, "");
 }
 function readString(value) {
   return typeof value === "string" && value.trim() ? value.trim() : null;
@@ -5095,6 +5389,7 @@ function migrateLoadedSettings(rawData) {
   );
   const settings = {
     wordFolder: normalizedWordFolder,
+    notifyNewWordRootMatches: readBoolean(raw.notifyNewWordRootMatches, DEFAULT_SETTINGS.notifyNewWordRootMatches),
     referenceFolder: normalizedReferenceFolder,
     authorizationToken: readString(raw.authorizationToken) ?? DEFAULT_SETTINGS.authorizationToken,
     studylistCache,
@@ -5256,7 +5551,7 @@ var DebouncedSettingsCommitter = class {
 // src/settings.ts
 function normalizePathInput(value) {
   const normalized = normalizeFolderPath2(value);
-  return normalized ? (0, import_obsidian10.normalizePath)(normalized) : "";
+  return normalized ? (0, import_obsidian11.normalizePath)(normalized) : "";
 }
 function createSection(containerEl, title, description) {
   const sectionEl = containerEl.createDiv({ cls: "eudic-sync-settings-section" });
@@ -5303,7 +5598,7 @@ function formatStudylistCatalogStatus(refreshedAt) {
   }
   return `Catalog updated ${refreshedDate.toLocaleString()}`;
 }
-var DefaultStudylistsModal = class extends import_obsidian10.Modal {
+var DefaultStudylistsModal = class extends import_obsidian11.Modal {
   constructor(app, plugin, selected, onChanged) {
     super(app);
     this.plugin = plugin;
@@ -5324,7 +5619,7 @@ var DefaultStudylistsModal = class extends import_obsidian10.Modal {
       cls: "eudic-sync-studylist-modal-description",
       text: "Choose the Eudic studylists assigned to newly created or clearly incomplete word notes. This does not change existing notes or push anything to Eudic."
     });
-    new import_obsidian10.Setting(this.contentEl).setClass("eudic-sync-studylist-toolbar").addSearch((search) => {
+    new import_obsidian11.Setting(this.contentEl).setClass("eudic-sync-studylist-toolbar").addSearch((search) => {
       search.setPlaceholder("Search name, language, or ID").onChange((value) => {
         this.query = value;
         this.renderList();
@@ -5337,7 +5632,7 @@ var DefaultStudylistsModal = class extends import_obsidian10.Modal {
     });
     this.statusEl = this.contentEl.createDiv({ cls: "eudic-sync-studylist-status" });
     this.listEl = this.contentEl.createDiv({ cls: "eudic-sync-studylist-list" });
-    new import_obsidian10.Setting(this.contentEl).setClass("eudic-sync-studylist-actions").addButton((button) => {
+    new import_obsidian11.Setting(this.contentEl).setClass("eudic-sync-studylist-actions").addButton((button) => {
       button.setButtonText("Cancel").onClick(() => this.close());
     }).addButton((button) => {
       button.setButtonText("Save").setCta().onClick(() => {
@@ -5383,7 +5678,7 @@ var DefaultStudylistsModal = class extends import_obsidian10.Modal {
         });
       }
       for (const item of group.items) {
-        new import_obsidian10.Setting(groupEl).setName(item.category.name).setDesc(`Eudic studylist ID: ${item.category.id}`).addToggle((toggle) => {
+        new import_obsidian11.Setting(groupEl).setName(item.category.name).setDesc(`Eudic studylist ID: ${item.category.id}`).addToggle((toggle) => {
           toggle.setValue(item.selected).onChange((selected) => {
             if (selected) {
               this.draftByKey.set(item.key, { ...item.category });
@@ -5416,7 +5711,7 @@ var DefaultStudylistsModal = class extends import_obsidian10.Modal {
     } catch (error) {
       const message = toErrorMessage(error);
       this.setStatus(`Refresh failed: ${message}`, true);
-      new import_obsidian10.Notice(`${PLUGIN_NAME}: failed to refresh Eudic studylist catalog: ${message}`, 8e3);
+      new import_obsidian11.Notice(`${PLUGIN_NAME}: failed to refresh Eudic studylist catalog: ${message}`, 8e3);
     } finally {
       this.refreshing = false;
       this.refreshButtonEl?.removeAttribute("disabled");
@@ -5432,13 +5727,13 @@ var DefaultStudylistsModal = class extends import_obsidian10.Modal {
       await this.plugin.updateSettings({ newWordDefaultStudylists: selected });
       this.close();
     } catch (error) {
-      new import_obsidian10.Notice(`${PLUGIN_NAME}: failed to save default studylists: ${toErrorMessage(error)}`, 8e3);
+      new import_obsidian11.Notice(`${PLUGIN_NAME}: failed to save default studylists: ${toErrorMessage(error)}`, 8e3);
     } finally {
       this.saving = false;
     }
   }
 };
-var EudicSyncSettingTab = class extends import_obsidian10.PluginSettingTab {
+var EudicSyncSettingTab = class extends import_obsidian11.PluginSettingTab {
   constructor(app, plugin) {
     super(app, plugin);
     this.plugin = plugin;
@@ -5460,7 +5755,7 @@ var EudicSyncSettingTab = class extends import_obsidian10.PluginSettingTab {
     const filename = `eudic-sync-settings-${formatBackupFilenameTimestamp(/* @__PURE__ */ new Date())}.json`;
     downloadJsonFile(filename, `${JSON.stringify(payload, null, 2)}
 `);
-    new import_obsidian10.Notice(`${PLUGIN_NAME}: exported plugin settings backup.`, 5e3);
+    new import_obsidian11.Notice(`${PLUGIN_NAME}: exported plugin settings backup.`, 5e3);
   }
   openImportSettingsPicker() {
     const input = document.createElement("input");
@@ -5504,13 +5799,13 @@ var EudicSyncSettingTab = class extends import_obsidian10.PluginSettingTab {
       await this.plugin.updateSettings(result.settings);
       this.display();
       const suffix = result.notices.length > 0 ? ` ${result.notices.join(" ")}` : "";
-      new import_obsidian10.Notice(`${PLUGIN_NAME}: imported plugin settings backup.${suffix}`, 8e3);
+      new import_obsidian11.Notice(`${PLUGIN_NAME}: imported plugin settings backup.${suffix}`, 8e3);
     } catch (error) {
       if (error instanceof SyntaxError) {
-        new import_obsidian10.Notice(`${PLUGIN_NAME}: invalid JSON in settings backup file.`, 8e3);
+        new import_obsidian11.Notice(`${PLUGIN_NAME}: invalid JSON in settings backup file.`, 8e3);
         return;
       }
-      new import_obsidian10.Notice(toErrorMessage(error), 8e3);
+      new import_obsidian11.Notice(toErrorMessage(error), 8e3);
     }
   }
   display() {
@@ -5527,7 +5822,7 @@ var EudicSyncSettingTab = class extends import_obsidian10.PluginSettingTab {
       "Basic setup",
       "\u5148\u786E\u8BA4\u63D2\u4EF6\u7BA1\u7406\u54EA\u4E9B\u7B14\u8BB0\uFF0C\u4EE5\u53CA\u5982\u4F55\u8FDE\u63A5\u6B27\u8DEF\u8BCD\u5178 OpenAPI\u3002"
     );
-    new import_obsidian10.Setting(basicSection).setName("Word notes folder").setDesc("Vault-relative path for word notes. Any vault-relative path can be used.").addText((text) => {
+    new import_obsidian11.Setting(basicSection).setName("Word notes folder").setDesc("Vault-relative path for word notes. Any vault-relative path can be used.").addText((text) => {
       const commit = async (value) => {
         const normalizedValue = normalizePathInput(value) || "Eudic/Words";
         text.setValue(normalizedValue);
@@ -5545,7 +5840,7 @@ var EudicSyncSettingTab = class extends import_obsidian10.PluginSettingTab {
         }
       });
     });
-    new import_obsidian10.Setting(basicSection).setName("Reference notes folder").setDesc("Vault-relative path for reference notes. Any vault-relative path can be used.").addText((text) => {
+    new import_obsidian11.Setting(basicSection).setName("Reference notes folder").setDesc("Vault-relative path for reference notes. Any vault-relative path can be used.").addText((text) => {
       const commit = async (value) => {
         const normalizedValue = normalizePathInput(value) || "Eudic/References";
         text.setValue(normalizedValue);
@@ -5563,7 +5858,7 @@ var EudicSyncSettingTab = class extends import_obsidian10.PluginSettingTab {
         }
       });
     });
-    new import_obsidian10.Setting(basicSection).setName("Eudic Authorization").setDesc("Authorization header value for the Eudic OpenAPI.").addText((text) => {
+    new import_obsidian11.Setting(basicSection).setName("Eudic Authorization").setDesc("Authorization header value for the Eudic OpenAPI.").addText((text) => {
       text.setPlaceholder("NIS xxxx").setValue(settings.authorizationToken).onChange((value) => {
         this.settingsCommitter.schedule({ authorizationToken: value.trim() });
       });
@@ -5575,25 +5870,28 @@ var EudicSyncSettingTab = class extends import_obsidian10.PluginSettingTab {
       "Sync output",
       "\u63A7\u5236\u540C\u6B65\u5230\u6B27\u8DEF\u8BCD\u5178\u7AEF\u65F6\u7684\u6700\u7EC8\u8F93\u51FA\u65B9\u5F0F\uFF0C\u4EE5\u53CA\u79BB\u5F00\u8BCD\u6761\u65F6\u662F\u5426\u81EA\u52A8\u540C\u6B65\u3002"
     );
-    new import_obsidian10.Setting(syncOutputSection).setName("Final note output mode").setDesc("Choose how the final synced note HTML is generated for Eudic.").addDropdown((dropdown) => {
+    new import_obsidian11.Setting(syncOutputSection).setName("Final note output mode").setDesc("Choose how the final synced note HTML is generated for Eudic.").addDropdown((dropdown) => {
       dropdown.addOption("minimal", "Minimal").addOption("compatible", "Compatible").setValue(settings.noteOutputMode).onChange(async (value) => {
         await this.plugin.updateSettings({ noteOutputMode: value === "compatible" ? "compatible" : "minimal" });
       });
     });
-    new import_obsidian10.Setting(syncOutputSection).setName("Include morphology in Eudic notes").setDesc("Include the current word's Morph. block in Eudic. Obsidian still shows the block in either mode.").addToggle((toggle) => {
+    new import_obsidian11.Setting(syncOutputSection).setName("Include morphology in Eudic notes").setDesc("Include the current word's Morph. block in Eudic. Obsidian still shows the block in either mode.").addToggle((toggle) => {
       toggle.setValue(settings.includeMorphologyInEudicNotes).onChange(async (value) => {
         await this.plugin.updateSettings({ includeMorphologyInEudicNotes: value });
       });
     });
-    new import_obsidian10.Setting(syncOutputSection).setName("Auto-sync when leaving word").setDesc("When enabled, leaving a dirty word note schedules an automatic sync for that word.").addToggle((toggle) => {
+    new import_obsidian11.Setting(syncOutputSection).setName("Suggest Root Entry reconciliation for new words").setDesc("Show a preview shortcut when new Word Entries match existing roots.").addToggle((toggle) => toggle.setValue(settings.notifyNewWordRootMatches).onChange(async (value) => {
+      await this.plugin.updateSettings({ notifyNewWordRootMatches: value });
+    }));
+    new import_obsidian11.Setting(syncOutputSection).setName("Auto-sync when leaving word").setDesc("When enabled, leaving a dirty word note schedules an automatic sync for that word.").addToggle((toggle) => {
       toggle.setValue(settings.enableAutoSyncWordOnLeave).onChange(async (value) => {
         await this.plugin.updateSettings({ enableAutoSyncWordOnLeave: value });
       });
     });
-    new import_obsidian10.Setting(syncOutputSection).setName("Studylist category authority").setDesc(
+    new import_obsidian11.Setting(syncOutputSection).setName("Studylist category authority").setDesc(
       "Obsidian chooses which existing Eudic studylists a word belongs to. Create, rename, and delete studylist categories in Eudic cloud first, then refresh them back into Obsidian. Empty studylist fields are safe by default: they are pushed only when the word is explicitly dirty."
     );
-    new import_obsidian10.Setting(syncOutputSection).setName("Default studylists for new words").setDesc(
+    new import_obsidian11.Setting(syncOutputSection).setName("Default studylists for new words").setDesc(
       `${getStudylistSelectionSummary(settings.newWordDefaultStudylists)}. ${formatStudylistCatalogStatus(settings.studylistCache.refreshedAt)}. Defaults affect only new or clearly incomplete word notes.`
     ).addButton((button) => {
       button.setButtonText("Manage\u2026").onClick(() => {
@@ -5602,7 +5900,7 @@ var EudicSyncSettingTab = class extends import_obsidian10.PluginSettingTab {
         }).open();
       });
     });
-    new import_obsidian10.Setting(syncOutputSection).setName("Reference metadata writeback").setDesc("Reference relationships are inferred from word-note embeds and written into visible reference properties for stable linking and repair.").addDropdown((dropdown) => {
+    new import_obsidian11.Setting(syncOutputSection).setName("Reference metadata writeback").setDesc("Reference relationships are inferred from word-note embeds and written into visible reference properties for stable linking and repair.").addDropdown((dropdown) => {
       dropdown.addOption("auto", "Auto").addOption("manual", "Manual command only").addOption("off", "Off").setValue(settings.referenceMetadataWriteMode).onChange(async (value) => {
         await this.plugin.updateSettings({
           referenceMetadataWriteMode: value === "manual" || value === "off" ? value : "auto"
@@ -5614,19 +5912,19 @@ var EudicSyncSettingTab = class extends import_obsidian10.PluginSettingTab {
       "Writing helpers",
       "\u8FD9\u4E9B\u8BBE\u7F6E\u5F71\u54CD\u4F60\u5728 Obsidian \u4E2D\u5199\u7B14\u8BB0\u65F6\u7684\u81EA\u52A8\u683C\u5F0F\u5316\u548C reference \u63D0\u53D6\u4F53\u9A8C\u3002"
     );
-    new import_obsidian10.Setting(writingHelpersSection).setName("Auto bold markers while editing").setDesc("Automatically write Markdown bold syntax around configured markers while editing managed word or reference notes.").addToggle((toggle) => {
+    new import_obsidian11.Setting(writingHelpersSection).setName("Auto bold markers while editing").setDesc("Automatically write Markdown bold syntax around configured markers while editing managed word or reference notes.").addToggle((toggle) => {
       toggle.setValue(settings.enableAutoBoldMarkersOnEdit).onChange(async (value) => {
         await this.plugin.updateSettings({ enableAutoBoldMarkersOnEdit: value });
       });
     });
-    new import_obsidian10.Setting(writingHelpersSection).setName("Bold markers").setDesc("Literal markers to bold in managed notes. Enter one marker per line; regular expressions are not supported.").addTextArea((text) => {
+    new import_obsidian11.Setting(writingHelpersSection).setName("Bold markers").setDesc("Literal markers to bold in managed notes. Enter one marker per line; regular expressions are not supported.").addTextArea((text) => {
       text.setPlaceholder("n.\ne.g.\nSyn.\nCog.\nP.S.").setValue(settings.boldMarkers.join("\n")).onChange((value) => {
         this.settingsCommitter.schedule({ boldMarkers: parseLines(value) });
       });
       configureTextarea(text, 6);
       this.flushDraftOnBlur(text.inputEl);
     });
-    new import_obsidian10.Setting(writingHelpersSection).setName("Auto-extract pending references on save").setDesc(
+    new import_obsidian11.Setting(writingHelpersSection).setName("Auto-extract pending references on save").setDesc(
       "When enabled, saving a word note converts ```eudic-reference``` blocks into shared reference notes before the note is written. Legacy ```eudic-example``` blocks are still recognized."
     ).addToggle((toggle) => {
       toggle.setValue(settings.enableAutoExtractPendingReferencesOnSave).onChange(async (value) => {
@@ -5638,7 +5936,7 @@ var EudicSyncSettingTab = class extends import_obsidian10.PluginSettingTab {
       "Semantic blocks",
       "\u914D\u7F6E\u8BED\u4E49\u5757\u7C7B\u578B\u8BC6\u522B\uFF0C\u4EE5\u53CA\u5728\u9884\u89C8\u548C\u540C\u6B65\u8F93\u51FA\u65F6\u5982\u4F55\u81EA\u52A8\u5904\u7406\u5F53\u524D\u8BCD\u6761\u3002"
     );
-    new import_obsidian10.Setting(semanticBlockSection).setName("Semantic block kind presets").setDesc(
+    new import_obsidian11.Setting(semanticBlockSection).setName("Semantic block kind presets").setDesc(
       "Enter one semantic block kind per line. These presets are used by Insert Eudic block, Wrap selection as Eudic block, and save/sync kind auto-detection."
     ).addTextArea((text) => {
       text.setPlaceholder("n.\nv.\na.\nCog.\nSyn.\nSyn./Cog.\nAnt.\nP.S.").setValue(settings.semanticBlockKindPresets.join("\n")).onChange((value) => {
@@ -5647,35 +5945,35 @@ var EudicSyncSettingTab = class extends import_obsidian10.PluginSettingTab {
       configureTextarea(text, 8);
       this.flushDraftOnBlur(text.inputEl);
     });
-    new import_obsidian10.Setting(semanticBlockSection).setName("Auto-bold word in semantic blocks").setDesc(
+    new import_obsidian11.Setting(semanticBlockSection).setName("Auto-bold word in semantic blocks").setDesc(
       "Automatically bold the current word inside matching semantic block kinds during preview and sync rendering. Can combine with auto-link as a bold link; manually bolded word text keeps its source styling."
     ).addToggle((toggle) => {
       toggle.setValue(settings.enableSemanticBlockWordBold).onChange(async (value) => {
         await this.plugin.updateSettings({ enableSemanticBlockWordBold: value });
       });
     });
-    new import_obsidian10.Setting(semanticBlockSection).setName("Render bold markers in semantic blocks").setDesc(
+    new import_obsidian11.Setting(semanticBlockSection).setName("Render bold markers in semantic blocks").setDesc(
       "Use Writing helpers > Bold markers during semantic block preview and sync rendering without modifying the source Markdown."
     ).addToggle((toggle) => {
       toggle.setValue(settings.enableSemanticBlockMarkerBold).onChange(async (value) => {
         await this.plugin.updateSettings({ enableSemanticBlockMarkerBold: value });
       });
     });
-    new import_obsidian10.Setting(semanticBlockSection).setName("Semantic block kinds for word bolding").setDesc("Enter one semantic block kind per line. Matching kinds bold the whole word when it starts with the current word, such as absent -> **absently**.").addTextArea((text) => {
+    new import_obsidian11.Setting(semanticBlockSection).setName("Semantic block kinds for word bolding").setDesc("Enter one semantic block kind per line. Matching kinds bold the whole word when it starts with the current word, such as absent -> **absently**.").addTextArea((text) => {
       text.setPlaceholder("n.\nv.\na.\nadj.\nadv.").setValue(settings.semanticBlockWordBoldKinds.join("\n")).onChange((value) => {
         this.settingsCommitter.schedule({ semanticBlockWordBoldKinds: parseLines(value) });
       });
       configureTextarea(text, 6);
       this.flushDraftOnBlur(text.inputEl);
     });
-    new import_obsidian10.Setting(semanticBlockSection).setName("Auto-link word in semantic blocks").setDesc(
+    new import_obsidian11.Setting(semanticBlockSection).setName("Auto-link word in semantic blocks").setDesc(
       "Automatically add managed Obsidian URL Scheme links inside matching semantic block kinds. Manually bolded words can still be linked, and partial bold styling is preserved. Word-note blocks link the current word; reference blocks link all words that reference that note."
     ).addToggle((toggle) => {
       toggle.setValue(settings.enableSemanticBlockWordLinks).onChange(async (value) => {
         await this.plugin.updateSettings({ enableSemanticBlockWordLinks: value });
       });
     });
-    new import_obsidian10.Setting(semanticBlockSection).setName("Semantic block kinds for word links").setDesc("Enter one semantic block kind per line. Matching kinds link only full current-word occurrences, such as absent but not absence.").addTextArea((text) => {
+    new import_obsidian11.Setting(semanticBlockSection).setName("Semantic block kinds for word links").setDesc("Enter one semantic block kind per line. Matching kinds link only full current-word occurrences, such as absent but not absence.").addTextArea((text) => {
       text.setPlaceholder("Cog.\nSyn.\nSyn./Cog.\nAnt.").setValue(settings.semanticBlockWordLinkKinds.join("\n")).onChange((value) => {
         this.settingsCommitter.schedule({ semanticBlockWordLinkKinds: parseLines(value) });
       });
@@ -5687,12 +5985,12 @@ var EudicSyncSettingTab = class extends import_obsidian10.PluginSettingTab {
       "Obsidian UI",
       "\u63A7\u5236\u63D2\u4EF6\u5728 Obsidian \u754C\u9762\u4E2D\u663E\u793A\u54EA\u4E9B\u540C\u6B65\u5165\u53E3\u548C\u72B6\u6001\u63D0\u793A\u3002"
     );
-    new import_obsidian10.Setting(obsidianUiSection).setName("Enable note header sync button").setDesc("Show a sync action in the current Markdown note header.").addToggle((toggle) => {
+    new import_obsidian11.Setting(obsidianUiSection).setName("Enable note header sync button").setDesc("Show a sync action in the current Markdown note header.").addToggle((toggle) => {
       toggle.setValue(settings.enableHeaderSyncButton).onChange(async (value) => {
         await this.plugin.updateSettings({ enableHeaderSyncButton: value });
       });
     });
-    new import_obsidian10.Setting(obsidianUiSection).setName("Enable status bar sync button").setDesc("Show sync status and a clickable sync action in the status bar.").addToggle((toggle) => {
+    new import_obsidian11.Setting(obsidianUiSection).setName("Enable status bar sync button").setDesc("Show sync status and a clickable sync action in the status bar.").addToggle((toggle) => {
       toggle.setValue(settings.enableStatusBarSyncButton).onChange(async (value) => {
         await this.plugin.updateSettings({ enableStatusBarSyncButton: value });
       });
@@ -5702,7 +6000,7 @@ var EudicSyncSettingTab = class extends import_obsidian10.PluginSettingTab {
       "Settings backup",
       "\u5907\u4EFD\u3001\u8FC1\u79FB\u6216\u6062\u590D\u63D2\u4EF6\u8BBE\u7F6E\u3002\u5BFC\u51FA\u7684 JSON \u9ED8\u8BA4\u5305\u542B Eudic Authorization Token\uFF0C\u8BF7\u6309\u654F\u611F\u4FE1\u606F\u4FDD\u7BA1\u3002"
     );
-    new import_obsidian10.Setting(backupSection).setName("Import and export").setDesc("Export a portable JSON backup, or import a previously exported settings file into this vault.").addButton((button) => {
+    new import_obsidian11.Setting(backupSection).setName("Import and export").setDesc("Export a portable JSON backup, or import a previously exported settings file into this vault.").addButton((button) => {
       button.setButtonText("Export settings").onClick(() => {
         this.exportSettingsBackup();
       });
@@ -5782,7 +6080,7 @@ var SerialTaskQueue = class {
 };
 
 // src/save-hook-controller.ts
-var import_obsidian11 = require("obsidian");
+var import_obsidian12 = require("obsidian");
 var EudicSyncSaveHookController = class {
   constructor(options) {
     this.options = options;
@@ -5792,7 +6090,7 @@ var EudicSyncSaveHookController = class {
     const markdownLeaves = this.options.app.workspace.getLeavesOfType("markdown");
     for (const leaf of markdownLeaves) {
       const view = leaf.view;
-      if (!(view instanceof import_obsidian11.MarkdownView)) {
+      if (!(view instanceof import_obsidian12.MarkdownView)) {
         continue;
       }
       this.installSaveHook(view);
@@ -5802,7 +6100,7 @@ var EudicSyncSaveHookController = class {
     const markdownLeaves = this.options.app.workspace.getLeavesOfType("markdown");
     for (const leaf of markdownLeaves) {
       const view = leaf.view;
-      if (!(view instanceof import_obsidian11.MarkdownView)) {
+      if (!(view instanceof import_obsidian12.MarkdownView)) {
         continue;
       }
       const originalSave = this.originalViewSaves.get(view);
@@ -5827,7 +6125,7 @@ var EudicSyncSaveHookController = class {
         try {
           await this.options.extractPendingReferences(view);
         } catch (error) {
-          new import_obsidian11.Notice(
+          new import_obsidian12.Notice(
             `${PLUGIN_NAME}: failed to auto-extract pending references: ${this.options.toErrorMessage(error)}`
           );
         }
@@ -5849,7 +6147,7 @@ var EudicSyncSaveHookController = class {
 };
 
 // src/eudic-mcp-client.ts
-var import_obsidian12 = require("obsidian");
+var import_obsidian13 = require("obsidian");
 
 // src/eudic-mcp-response.ts
 function isRecord2(value) {
@@ -6126,7 +6424,7 @@ var EudicMcpClient = class {
     const url = `${EUDIC_MCP_API_BASE_URL}/${encodeURIComponent(normalizedLanguage)}/mcp`;
     let response;
     try {
-      const request = (this.options.request ?? import_obsidian12.requestUrl)({
+      const request = (this.options.request ?? import_obsidian13.requestUrl)({
         url,
         method: "POST",
         contentType: "application/json",
@@ -7828,7 +8126,7 @@ function applyWordSyncFrontmatterPatchToEditor(editor, data) {
 }
 
 // src/alias-sync.ts
-var import_obsidian13 = require("obsidian");
+var import_obsidian14 = require("obsidian");
 
 // src/hash.ts
 function bytesToHex(bytes) {
@@ -7996,7 +8294,7 @@ var AliasSyncService = class {
     });
   }
   findConflict(currentFile, aliases) {
-    const currentPath = (0, import_obsidian13.normalizePath)(currentFile.path);
+    const currentPath = (0, import_obsidian14.normalizePath)(currentFile.path);
     const normalizedAliases = aliases.map((alias) => ({
       original: alias,
       key: normalizeKey(alias)
@@ -8006,7 +8304,7 @@ var AliasSyncService = class {
       if (isWordSyncDisabledFrontmatter(frontmatter)) {
         continue;
       }
-      const filePath = (0, import_obsidian13.normalizePath)(file.path);
+      const filePath = (0, import_obsidian14.normalizePath)(file.path);
       const fileMainWord = getConfiguredWord(frontmatter, file);
       const fileMainWordKey = normalizeKey(fileMainWord);
       if (filePath === currentPath) {
@@ -9627,17 +9925,17 @@ function getStudylistPushNoticeText(result) {
 }
 
 // src/sync-orchestrator.ts
-var import_obsidian14 = require("obsidian");
+var import_obsidian15 = require("obsidian");
 var SyncOrchestrator = class {
   constructor(options) {
     this.options = options;
     this.inFlightSyncPaths = /* @__PURE__ */ new Set();
   }
   isSyncInFlight(file) {
-    return this.inFlightSyncPaths.has((0, import_obsidian14.normalizePath)(file.path));
+    return this.inFlightSyncPaths.has((0, import_obsidian15.normalizePath)(file.path));
   }
   beginSync(file) {
-    const normalizedPath = (0, import_obsidian14.normalizePath)(file.path);
+    const normalizedPath = (0, import_obsidian15.normalizePath)(file.path);
     if (this.inFlightSyncPaths.has(normalizedPath)) {
       return false;
     }
@@ -9646,13 +9944,13 @@ var SyncOrchestrator = class {
     return true;
   }
   endSync(file) {
-    this.inFlightSyncPaths.delete((0, import_obsidian14.normalizePath)(file.path));
+    this.inFlightSyncPaths.delete((0, import_obsidian15.normalizePath)(file.path));
     this.options.refreshUi();
   }
   async syncFile(file, options = {}) {
     if (!this.beginSync(file)) {
       if (!options.silentIfAlreadySyncing) {
-        new import_obsidian14.Notice(`${PLUGIN_NAME}: "${file.basename}" is already syncing.`);
+        new import_obsidian15.Notice(`${PLUGIN_NAME}: "${file.basename}" is already syncing.`);
       }
       return;
     }
@@ -9684,10 +9982,10 @@ var SyncOrchestrator = class {
         );
       }
       if (options.source === "auto" && result.uploaded && !result.error) {
-        new import_obsidian14.Notice(`${PLUGIN_NAME}: auto-synced "${result.word}".`);
+        new import_obsidian15.Notice(`${PLUGIN_NAME}: auto-synced "${result.word}".`);
       } else if (options.source !== "auto") {
         const studylistSummary = studylistResult ? ` ${getStudylistPushNoticeText(studylistResult).replace(`${PLUGIN_NAME}: `, "")}` : "";
-        new import_obsidian14.Notice(`${getSyncWordNoticeText(result)}${studylistSummary}`, 8e3);
+        new import_obsidian15.Notice(`${getSyncWordNoticeText(result)}${studylistSummary}`, 8e3);
       }
     } finally {
       this.endSync(file);
@@ -9704,7 +10002,7 @@ var SyncOrchestrator = class {
 };
 
 // src/ui-controller.ts
-var import_obsidian15 = require("obsidian");
+var import_obsidian16 = require("obsidian");
 var EudicSyncUiController = class {
   constructor(options) {
     this.options = options;
@@ -9724,7 +10022,7 @@ var EudicSyncUiController = class {
     const markdownLeaves = this.options.app.workspace.getLeavesOfType("markdown");
     for (const leaf of markdownLeaves) {
       const view = leaf.view;
-      if (view instanceof import_obsidian15.MarkdownView) {
+      if (view instanceof import_obsidian16.MarkdownView) {
         this.removeHeaderAction(view);
       }
     }
@@ -9774,7 +10072,7 @@ var EudicSyncUiController = class {
     }
     this.statusBarEl.setAttribute("aria-label", titleParts.join(" "));
     const iconEl = this.statusBarEl.createSpan({ cls: "eudic-sync-status-bar-icon" });
-    (0, import_obsidian15.setIcon)(iconEl, getStatusIcon(context.effectiveStatus));
+    (0, import_obsidian16.setIcon)(iconEl, getStatusIcon(context.effectiveStatus));
     this.statusBarEl.createSpan({ text: statusLabel });
   }
   refreshHeaderActions() {
@@ -9782,7 +10080,7 @@ var EudicSyncUiController = class {
       this.clearHeaderActions();
       return;
     }
-    const activeView = this.options.app.workspace.getActiveViewOfType(import_obsidian15.MarkdownView);
+    const activeView = this.options.app.workspace.getActiveViewOfType(import_obsidian16.MarkdownView);
     const file = activeView?.file;
     if (!activeView || !file) {
       this.clearHeaderActions();
@@ -9811,7 +10109,7 @@ var EudicSyncUiController = class {
     const existingAction = this.headerActions.get(activeView);
     const existingFilePath = this.headerActionFilePaths.get(activeView);
     if (existingAction && existingFilePath === file.path) {
-      (0, import_obsidian15.setIcon)(existingAction, icon);
+      (0, import_obsidian16.setIcon)(existingAction, icon);
       existingAction.dataset.status = context.effectiveStatus;
       existingAction.setAttribute("aria-label", title);
       existingAction.setAttribute("title", title);
@@ -9820,7 +10118,7 @@ var EudicSyncUiController = class {
     this.removeHeaderAction(activeView);
     const action = activeView.addAction(icon, title, () => {
       if (this.options.isSyncInFlight(file)) {
-        new import_obsidian15.Notice(`${PLUGIN_NAME}: "${file.basename}" is already syncing.`);
+        new import_obsidian16.Notice(`${PLUGIN_NAME}: "${file.basename}" is already syncing.`);
         return;
       }
       void this.options.syncCurrentWord();
@@ -9834,7 +10132,7 @@ var EudicSyncUiController = class {
     const markdownLeaves = this.options.app.workspace.getLeavesOfType("markdown");
     for (const leaf of markdownLeaves) {
       const view = leaf.view;
-      if (view instanceof import_obsidian15.MarkdownView && view !== activeView) {
+      if (view instanceof import_obsidian16.MarkdownView && view !== activeView) {
         this.removeHeaderAction(view);
       }
     }
@@ -9851,7 +10149,7 @@ var EudicSyncUiController = class {
 };
 
 // src/vault-event-controller.ts
-var import_obsidian16 = require("obsidian");
+var import_obsidian17 = require("obsidian");
 var EudicSyncVaultEventController = class {
   constructor(options) {
     this.options = options;
@@ -9883,7 +10181,7 @@ var EudicSyncVaultEventController = class {
   }
   scheduleReferenceUsageRefresh(referencePaths) {
     for (const referencePath of referencePaths) {
-      const normalizedPath = (0, import_obsidian16.normalizePath)(referencePath);
+      const normalizedPath = (0, import_obsidian17.normalizePath)(referencePath);
       if (normalizedPath) {
         this.pendingReferenceUsagePaths.add(normalizedPath);
       }
@@ -9920,7 +10218,7 @@ var EudicSyncVaultEventController = class {
     this.options.plugin.registerEvent(
       this.options.app.workspace.on("editor-change", (editor, info) => {
         const file = info.file;
-        if (!(file instanceof import_obsidian16.TFile) || file.extension !== "md") {
+        if (!(file instanceof import_obsidian17.TFile) || file.extension !== "md") {
           return;
         }
         void this.options.onEditorChange(file, editor.getValue(), editor);
@@ -9957,7 +10255,7 @@ var EudicSyncVaultEventController = class {
       await this.options.refreshReferenceUsage(referencePaths);
     } catch (error) {
       console.error(`${PLUGIN_NAME}: failed to refresh Reference usage`, error);
-      new import_obsidian16.Notice(`${PLUGIN_NAME}: failed to refresh Reference usage: ${this.options.toErrorMessage(error)}`, 8e3);
+      new import_obsidian17.Notice(`${PLUGIN_NAME}: failed to refresh Reference usage: ${this.options.toErrorMessage(error)}`, 8e3);
     } finally {
       this.refreshUi();
     }
@@ -9976,7 +10274,7 @@ function resolveWordDirtySignatureDecision(state) {
 }
 
 // src/word-frontmatter.ts
-var import_obsidian17 = require("obsidian");
+var import_obsidian18 = require("obsidian");
 function parseFrontmatterFromMarkdown(markdown, file) {
   const lines = markdown.replace(/^\uFEFF/, "").split("\n");
   if ((lines[0] ?? "").replace(/\r$/, "").trim() !== "---") {
@@ -9993,7 +10291,7 @@ function parseFrontmatterFromMarkdown(markdown, file) {
     throw new Error(`Malformed YAML frontmatter in ${file.path}: missing closing fence.`);
   }
   try {
-    const parsed = (0, import_obsidian17.parseYaml)(lines.slice(1, endLine).map((line) => line.replace(/\r$/, "")).join("\n"));
+    const parsed = (0, import_obsidian18.parseYaml)(lines.slice(1, endLine).map((line) => line.replace(/\r$/, "")).join("\n"));
     if (parsed === null || parsed === void 0) {
       return {};
     }
@@ -10222,7 +10520,7 @@ function restoreOptionalAttribute(el, name, value) {
     el.setAttribute(name, value);
   }
 }
-var EudicBlockInteractionRenderChild = class extends import_obsidian18.MarkdownRenderChild {
+var EudicBlockInteractionRenderChild = class extends import_obsidian19.MarkdownRenderChild {
   constructor(previewEl, enterEditMode) {
     super(previewEl);
     this.previewEl = previewEl;
@@ -10277,7 +10575,7 @@ var EudicBlockInteractionRenderChild = class extends import_obsidian18.MarkdownR
 var AUTO_SYNC_AFTER_LEAVE_DELAY_MS = 2e3;
 var EDITOR_CHANGE_DEBOUNCE_MS = 150;
 function isMarkdownFile3(file) {
-  return file instanceof import_obsidian18.TFile && file.extension === "md";
+  return file instanceof import_obsidian19.TFile && file.extension === "md";
 }
 function toErrorMessage7(error) {
   if (error instanceof Error) {
@@ -10310,7 +10608,7 @@ async function copyTextToClipboard(text) {
     textarea.remove();
   }
 }
-var EudicSyncPlugin = class extends import_obsidian18.Plugin {
+var EudicSyncPlugin = class extends import_obsidian19.Plugin {
   constructor() {
     super(...arguments);
     this.settings = DEFAULT_SETTINGS;
@@ -10329,7 +10627,7 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
       getReferenceMetadataWriteMode: () => this.settings.referenceMetadataWriteMode,
       onWordRead: (file, markdown) => {
         if (this.captureStartupWordMarkdown) {
-          this.startupWordMarkdown.set((0, import_obsidian18.normalizePath)(file.path), markdown);
+          this.startupWordMarkdown.set((0, import_obsidian19.normalizePath)(file.path), markdown);
         }
       }
     });
@@ -10368,6 +10666,10 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
       referenceIndex: this.referenceIndex,
       getSettings: () => this.settings
     });
+    this.rootOpportunities = new RootOpportunityIndex();
+    this.rootIndexUpdates = /* @__PURE__ */ new Set();
+    this.newRootWords = /* @__PURE__ */ new Map();
+    this.rootDetectionReady = false;
     this.suppressedWrites = /* @__PURE__ */ new Map();
     this.inFlightDeletePaths = /* @__PURE__ */ new Set();
     this.typedDeleteInFlight = false;
@@ -10511,6 +10813,11 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
     this.registerMarkdownProcessors();
     this.uiController.initialize(this.addStatusBarItem());
     this.commandController.registerCommands();
+    this.addCommand({
+      id: "reconcile-all-root-entries",
+      name: "Reconcile All Root Entries",
+      callback: () => this.openAllRootEntries()
+    });
     this.registerWorkspaceEvents();
     this.commandController.registerFileMenuAction();
     this.registerProtocolHandler();
@@ -10518,11 +10825,13 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
     this.refreshUi();
     this.registerVaultEventsOnLayoutReady();
     for (const message of this.startupNotices) {
-      new import_obsidian18.Notice(message, 8e3);
+      new import_obsidian19.Notice(message, 8e3);
     }
   }
   onunload() {
     this.isUnloaded = true;
+    window.clearTimeout(this.rootIndexTimer);
+    this.rootDetectionReady = false;
     this.activeBatchAbortController?.abort();
     this.activeBatchAbortController = null;
     this.managedIndexCoordinator.cancel();
@@ -10551,6 +10860,7 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
     }
     if (impact.rebuildManagedIndex) {
       await this.managedIndexCoordinator.rebuild("settings-scope-change");
+      this.queueInitialRootIndex();
     }
     if (impact.refreshStudylistSnapshots) {
       this.studylistService.captureAllLocalSnapshots();
@@ -10560,7 +10870,7 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
     }
     if (impact.markAllWordsDirty) {
       const markedCount = await this.markAllSyncWordsDirty();
-      new import_obsidian18.Notice(
+      new import_obsidian19.Notice(
         `${PLUGIN_NAME}: note output mode changed to ${this.settings.noteOutputMode}. Marked ${markedCount} word(s) dirty.`
       );
     }
@@ -10596,7 +10906,7 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
       const isLiveEudicBlock = !!el.closest(".cm-preview-code-block.cm-lang-eudic-block");
       const enterEditMode = () => {
         const view = this.getActiveMarkdownView();
-        if (!sectionInfo || !view?.file || (0, import_obsidian18.normalizePath)(view.file.path) !== (0, import_obsidian18.normalizePath)(ctx.sourcePath)) {
+        if (!sectionInfo || !view?.file || (0, import_obsidian19.normalizePath)(view.file.path) !== (0, import_obsidian19.normalizePath)(ctx.sourcePath)) {
           return false;
         }
         view.editor.setCursor({
@@ -10606,7 +10916,7 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
         view.editor.focus();
         return true;
       };
-      const child = isLiveEudicBlock ? new EudicBlockInteractionRenderChild(el, enterEditMode) : new import_obsidian18.MarkdownRenderChild(el);
+      const child = isLiveEudicBlock ? new EudicBlockInteractionRenderChild(el, enterEditMode) : new import_obsidian19.MarkdownRenderChild(el);
       ctx.addChild(child);
       const currentWord = this.getActiveWordFileForSemanticPreview();
       const semanticOptions = await this.getSemanticBlockTransformOptionsForSourcePath(ctx.sourcePath, currentWord);
@@ -10615,7 +10925,7 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
       const expand = isMorphology || kind === "Cog." && this.pathScope.isReferencePath(ctx.sourcePath) && source.includes("![[");
       const dependencies = [];
       const renderMarkdown = () => expand ? transformEudicBlockForRender(this.app, this.pathScope, kind, source, ctx.sourcePath, semanticOptions, void 0, { dependencies }) : Promise.resolve(renderEudicBlockToMarkdown(kind, source, semanticOptions));
-      await import_obsidian18.MarkdownRenderer.render(this.app, await renderMarkdown(), el, ctx.sourcePath, child);
+      await import_obsidian19.MarkdownRenderer.render(this.app, await renderMarkdown(), el, ctx.sourcePath, child);
       if (isMorphology) {
         const targets = new Set(dependencies.filter((dependency) => dependency.profile).map(
           (dependency) => dependency.path ?? dependency.target.split("#")[0]?.replace(/(?:\.md)?$/, ".md")
@@ -10630,7 +10940,7 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
           dependencies.length = 0;
           void renderMarkdown().then(async (markdown) => {
             const next = document.createElement("div");
-            await import_obsidian18.MarkdownRenderer.render(this.app, markdown, next, ctx.sourcePath, child);
+            await import_obsidian19.MarkdownRenderer.render(this.app, markdown, next, ctx.sourcePath, child);
             if (revision === generation) el.replaceChildren(...Array.from(next.childNodes));
           }).catch((error) => console.error("Eudic Sync: could not refresh Morph. preview", error));
         };
@@ -10648,7 +10958,7 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
   }
   getActiveWordFileForSemanticPreview() {
     const activeFile = this.app.workspace.getActiveFile();
-    if (!(activeFile instanceof import_obsidian18.TFile) || activeFile.extension !== "md" || !this.pathScope.isWordPath(activeFile.path)) {
+    if (!(activeFile instanceof import_obsidian19.TFile) || activeFile.extension !== "md" || !this.pathScope.isWordPath(activeFile.path)) {
       return null;
     }
     return activeFile;
@@ -10662,7 +10972,7 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
   }
   registerProtocolHandler() {
     this.registerObsidianProtocolHandler(EUDIC_PROTOCOL_ACTION, (params) => {
-      void this.handleManagedObsidianProtocol(params);
+      void this.handleManagedObsidianProtocol(params).catch((error) => new import_obsidian19.Notice(`${PLUGIN_NAME}: ${toErrorMessage7(error)}`));
     });
   }
   registerVaultEventsOnLayoutReady() {
@@ -10689,7 +10999,7 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
       }
       this.startupWordMarkdown.clear();
       console.error(`${PLUGIN_NAME}: failed to initialize managed index`, error);
-      new import_obsidian18.Notice(`${PLUGIN_NAME}: managed index initialization failed: ${toErrorMessage7(error)}`, 8e3);
+      new import_obsidian19.Notice(`${PLUGIN_NAME}: managed index initialization failed: ${toErrorMessage7(error)}`, 8e3);
       return;
     } finally {
       this.captureStartupWordMarkdown = false;
@@ -10698,6 +11008,8 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
       return;
     }
     this.captureStartupKnownPaths();
+    this.rootDetectionReady = true;
+    this.queueInitialRootIndex();
     this.lastActiveWordPath = this.getActiveWordPath();
     const activeFile = this.getActiveMarkdownFile();
     if (activeFile && this.pathScope.isWordPath(activeFile.path)) {
@@ -10744,12 +11056,12 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
   }
   handleStartupTaskError(label, error) {
     console.error(`${PLUGIN_NAME}: startup task failed (${label})`, error);
-    new import_obsidian18.Notice(`${PLUGIN_NAME}: startup task failed (${label}): ${toErrorMessage7(error)}`, 8e3);
+    new import_obsidian19.Notice(`${PLUGIN_NAME}: startup task failed (${label}): ${toErrorMessage7(error)}`, 8e3);
   }
   captureStartupKnownPaths() {
     this.startupKnownPaths.clear();
     for (const file of [...this.managedFiles.getWordFiles(), ...this.managedFiles.getReferenceFiles()]) {
-      this.startupKnownPaths.add((0, import_obsidian18.normalizePath)(file.path));
+      this.startupKnownPaths.add((0, import_obsidian19.normalizePath)(file.path));
     }
   }
   scheduleStartupKnownPathClear() {
@@ -10770,40 +11082,40 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
     try {
       this.invalidateSemanticReferenceCaches();
       await this.perf.measure("reference.rebuildAll.manual", () => this.managedIndexCoordinator.rebuild("manual"));
-      new import_obsidian18.Notice(`${PLUGIN_NAME}: rebuilt Reference graph.`);
+      new import_obsidian19.Notice(`${PLUGIN_NAME}: rebuilt Reference graph.`);
       this.refreshUi();
     } catch (error) {
       console.error(`${PLUGIN_NAME}: failed to rebuild reference index`, error);
-      new import_obsidian18.Notice(`${PLUGIN_NAME}: failed to rebuild Reference index: ${toErrorMessage7(error)}`, 8e3);
+      new import_obsidian19.Notice(`${PLUGIN_NAME}: failed to rebuild Reference index: ${toErrorMessage7(error)}`, 8e3);
     }
   }
   async rebuildLegacyReferenceMetadata() {
     try {
       this.invalidateSemanticReferenceCaches();
-      new import_obsidian18.Notice(`${PLUGIN_NAME}: repairing All Reference metadata...`);
+      new import_obsidian19.Notice(`${PLUGIN_NAME}: repairing All Reference metadata...`);
       const result = await this.perf.measure(
         "reference.repairMetadata.manual",
         () => this.referenceIndex.repairAllReferenceMetadata({ write: true })
       );
       await this.markWordsDirtyByPaths(result.affectedWordPaths);
-      new import_obsidian18.Notice(
+      new import_obsidian19.Notice(
         `${PLUGIN_NAME}: repaired All Reference metadata (${result.scannedWordCount} word note(s) scanned, ${result.wordMetadataUpdated} word note(s), ${result.referenceMetadataUpdated} reference note(s) updated).`
       );
       this.refreshUi();
     } catch (error) {
       console.error(`${PLUGIN_NAME}: failed to repair reference metadata`, error);
-      new import_obsidian18.Notice(`${PLUGIN_NAME}: failed to repair Reference metadata: ${toErrorMessage7(error)}`, 8e3);
+      new import_obsidian19.Notice(`${PLUGIN_NAME}: failed to repair Reference metadata: ${toErrorMessage7(error)}`, 8e3);
     }
   }
   async repairCurrentReferenceMetadata() {
     const file = this.getActiveMarkdownFile();
     if (!file || !this.pathScope.isReferencePath(file.path)) {
-      new import_obsidian18.Notice(`${PLUGIN_NAME}: open a reference note in the configured References folder first.`);
+      new import_obsidian19.Notice(`${PLUGIN_NAME}: open a reference note in the configured References folder first.`);
       return;
     }
     try {
       this.invalidateSemanticReferenceCaches([file.path]);
-      new import_obsidian18.Notice(`${PLUGIN_NAME}: repairing Reference metadata for "${file.basename}"...`);
+      new import_obsidian19.Notice(`${PLUGIN_NAME}: repairing Reference metadata for "${file.basename}"...`);
       await this.ensureReferenceManagedFrontmatter(file);
       const result = await this.perf.measure(
         "reference.repairMetadata.current",
@@ -10813,13 +11125,13 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
         })
       );
       await this.markWordsDirtyByPaths(result.affectedWordPaths);
-      new import_obsidian18.Notice(
+      new import_obsidian19.Notice(
         `${PLUGIN_NAME}: repaired "${file.basename}" (${result.scannedWordCount} word note(s) scanned, ${result.wordPaths.length} referring word note(s), ${result.referenceMetadataUpdated} reference note updated).`
       );
       this.refreshUi();
     } catch (error) {
       console.error(`${PLUGIN_NAME}: failed to repair current reference metadata`, error);
-      new import_obsidian18.Notice(`${PLUGIN_NAME}: failed to repair current Reference metadata: ${toErrorMessage7(error)}`, 8e3);
+      new import_obsidian19.Notice(`${PLUGIN_NAME}: failed to repair current Reference metadata: ${toErrorMessage7(error)}`, 8e3);
     }
   }
   registerWorkspaceEvents() {
@@ -10859,7 +11171,7 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
     const save = this.settingsSaveQueue.then(() => this.saveData(snapshot));
     this.settingsSaveQueue = save.catch((error) => {
       console.error(`${PLUGIN_NAME}: failed to save settings`, error);
-      new import_obsidian18.Notice(`${PLUGIN_NAME}: failed to save settings: ${toErrorMessage7(error)}`, 8e3);
+      new import_obsidian19.Notice(`${PLUGIN_NAME}: failed to save settings: ${toErrorMessage7(error)}`, 8e3);
     });
     return save;
   }
@@ -10888,7 +11200,7 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
     this.wordSyncSignatures.clear();
     this.wordCleanSyncSignatures.clear();
     for (const file of this.managedFiles.getWordFiles()) {
-      const normalizedPath = (0, import_obsidian18.normalizePath)(file.path);
+      const normalizedPath = (0, import_obsidian19.normalizePath)(file.path);
       const markdown = this.startupWordMarkdown.get(normalizedPath) ?? await this.app.vault.cachedRead(file);
       const signature = getWordSyncSignature(markdown);
       this.wordSyncSignatures.set(normalizedPath, signature);
@@ -10902,7 +11214,7 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
     if (!this.pathScope.isWordPath(file.path)) {
       return;
     }
-    const normalizedPath = (0, import_obsidian18.normalizePath)(file.path);
+    const normalizedPath = (0, import_obsidian19.normalizePath)(file.path);
     const context = this.getDisplayWordContext(file);
     if (context?.bodyStatus !== "synced") {
       return;
@@ -10918,7 +11230,7 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
     this.nonRestorableBodyDirtyPaths.delete(normalizedPath);
   }
   recordWordBodySyncedFromMarkdown(file, markdown) {
-    const normalizedPath = (0, import_obsidian18.normalizePath)(file.path);
+    const normalizedPath = (0, import_obsidian19.normalizePath)(file.path);
     const signature = getWordSyncSignature(markdown);
     this.wordSyncSignatures.set(normalizedPath, signature);
     this.wordCleanSyncSignatures.set(normalizedPath, signature);
@@ -10929,7 +11241,7 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
     this.setWordBodyStatusOverride(file, "synced", null);
   }
   handleEditorChange(file, _markdown, editor) {
-    const normalizedPath = (0, import_obsidian18.normalizePath)(file.path);
+    const normalizedPath = (0, import_obsidian19.normalizePath)(file.path);
     const existingTimer = this.editorChangeTimers.get(normalizedPath);
     if (existingTimer !== void 0) {
       window.clearTimeout(existingTimer);
@@ -10956,7 +11268,7 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
     if (!this.syncService.canSyncFile(file)) {
       return;
     }
-    const normalizedPath = (0, import_obsidian18.normalizePath)(file.path);
+    const normalizedPath = (0, import_obsidian19.normalizePath)(file.path);
     const nextSignature = getWordSyncSignature(markdown);
     const expectedSyncPatchSignature = this.syncingEditorWordStatusPatchSignatures.get(normalizedPath);
     if (expectedSyncPatchSignature) {
@@ -10998,6 +11310,22 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
     this.setWordBodyStatusOverride(file, "dirty", lastError);
   }
   async handleManagedObsidianProtocol(params) {
+    if (params.op === "preview-root") {
+      const request = await readRootPreviewRequest(this.app, params);
+      if (!this.pathScope.isReferencePath(request.relative)) throw new Error("Root Entry is outside the Reference folder.");
+      const deadline = Date.now() + 8e3;
+      let file = null;
+      while (!this.isUnloaded && Date.now() < deadline) {
+        if (this.app.workspace.layoutReady) file = this.app.vault.getFileByPath(request.relative);
+        if (file) break;
+        await new Promise((resolve) => window.setTimeout(resolve, 100));
+      }
+      if (!file || this.isUnloaded) throw new Error(`Open the Root Entry manually \xB7 ${request.relative}`);
+      const leaf2 = this.app.workspace.getMostRecentLeaf() ?? this.app.workspace.getLeaf(false);
+      await leaf2.openFile(file);
+      await this.reconcileRootEntries([file], request.candidate, request.acknowledge);
+      return;
+    }
     this.managedFiles.rebuild();
     const resolved = resolveManagedFileFromProtocol(
       this.app,
@@ -11006,7 +11334,7 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
       (kind) => kind === "word" ? this.managedFiles.getWordFiles() : this.managedFiles.getReferenceFiles()
     );
     if (resolved.error || !resolved.file) {
-      new import_obsidian18.Notice(`${PLUGIN_NAME}: ${resolved.error ?? "Failed to resolve the managed Obsidian link."}`);
+      new import_obsidian19.Notice(`${PLUGIN_NAME}: ${resolved.error ?? "Failed to resolve the managed Obsidian link."}`);
       return;
     }
     const leaf = this.app.workspace.getMostRecentLeaf() ?? this.app.workspace.getLeaf(false);
@@ -11027,6 +11355,7 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
       return;
     }
     this.managedFiles.update(file);
+    if (this.pathScope.isReferencePath(file.path)) this.queueRootIndexUpdate(file);
     if (this.consumeSuppressedWrite(file.path)) {
       this.refreshUi();
       return;
@@ -11034,7 +11363,7 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
     if (this.pathScope.isWordPath(file.path)) {
       this.syncService.invalidateWordRenderCache(file.path);
       const markdown = await this.app.vault.cachedRead(file);
-      const normalizedPath = (0, import_obsidian18.normalizePath)(file.path);
+      const normalizedPath = (0, import_obsidian19.normalizePath)(file.path);
       const isOpenWord = this.isMarkdownFileOpen(file);
       const nextWordSyncSignature = getWordSyncSignature(markdown);
       await this.studylistService.handleWordModify(file, markdown);
@@ -11086,11 +11415,13 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
       return;
     }
     if (this.pathScope.isWordPath(file.path)) {
+      if (this.newRootWords.has(file)) this.scheduleRootOpportunityCheck();
       this.releaseWordStatusOverridesIfMetadataCaughtUp(file);
       this.refreshUi();
       return;
     }
     if (this.pathScope.isReferencePath(file.path)) {
+      this.queueRootIndexUpdate(file);
       this.refreshUi();
     }
   }
@@ -11120,12 +11451,13 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
       return;
     }
     this.managedFiles.update(file);
-    const normalizedPath = (0, import_obsidian18.normalizePath)(file.path);
+    const normalizedPath = (0, import_obsidian19.normalizePath)(file.path);
     if (this.startupKnownPaths.delete(normalizedPath)) {
       this.refreshUi();
       return;
     }
     if (this.pathScope.isWordPath(file.path)) {
+      this.queueNewRootWord(file);
       this.syncService.invalidateWordRenderCache(file.path);
       const ensured = await this.ensureManagedWordProperties(file, { trigger: "create" });
       if (ensured.skipped) {
@@ -11139,11 +11471,12 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
       this.scheduleReferenceUsageRefresh(result.affectedReferencePaths);
       await this.syncService.markWordDirty(file);
       this.setWordBodyDirtyOverride(file, null);
-      this.wordSyncSignatures.set((0, import_obsidian18.normalizePath)(file.path), getWordSyncSignature(ensured.markdown));
+      this.wordSyncSignatures.set((0, import_obsidian19.normalizePath)(file.path), getWordSyncSignature(ensured.markdown));
       this.refreshUi();
       return;
     }
     if (this.pathScope.isReferencePath(file.path)) {
+      this.queueRootIndexUpdate(file);
       await this.managedIndexCoordinator.ensureReady();
       await this.ensureReferenceManagedFrontmatter(file);
       const lookup = await this.referenceIndex.findWordsReferencingWithFallback(file.path);
@@ -11153,11 +11486,12 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
     }
   }
   async handleDelete(file) {
-    const normalizedPath = (0, import_obsidian18.normalizePath)(file.path);
+    const normalizedPath = (0, import_obsidian19.normalizePath)(file.path);
     await this.perf.measure("event.delete", () => this.handleDeleteInternal(normalizedPath));
   }
   async handleDeleteInternal(normalizedPath) {
     this.managedFiles.remove(normalizedPath);
+    this.rootOpportunities.remove(normalizedPath);
     this.startupKnownPaths.delete(normalizedPath);
     this.cancelAutoSyncTimer(normalizedPath);
     this.studylistService.removeWord(normalizedPath);
@@ -11189,9 +11523,14 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
     await this.perf.measure("event.rename", () => this.handleRenameInternal(file, oldPath));
   }
   async handleRenameInternal(file, oldPath) {
-    const normalizedOldPath = (0, import_obsidian18.normalizePath)(oldPath);
-    const normalizedNewPath = (0, import_obsidian18.normalizePath)(file.path);
+    const normalizedOldPath = (0, import_obsidian19.normalizePath)(oldPath);
+    const normalizedNewPath = (0, import_obsidian19.normalizePath)(file.path);
     this.managedFiles.rename(file, normalizedOldPath);
+    if (isMarkdownFile3(file)) {
+      this.rootOpportunities.remove(normalizedOldPath, file);
+      if (this.pathScope.isReferencePath(file.path)) this.queueRootIndexUpdate(file);
+      if (this.pathScope.isWordPath(file.path) && (!this.pathScope.isWordPath(normalizedOldPath) || this.newRootWords.has(file))) this.queueNewRootWord(file);
+    }
     this.startupKnownPaths.delete(normalizedOldPath);
     this.startupKnownPaths.delete(normalizedNewPath);
     const impactedWordPaths = /* @__PURE__ */ new Set();
@@ -11232,7 +11571,7 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
           affectedReferencePaths.add(referencePath);
         }
         shouldRepairAffectedReferenceMetadata = true;
-        this.wordSyncSignatures.set((0, import_obsidian18.normalizePath)(file.path), getWordSyncSignature(markdown));
+        this.wordSyncSignatures.set((0, import_obsidian19.normalizePath)(file.path), getWordSyncSignature(markdown));
       } else {
         for (const referencePath of await this.managedIndexCoordinator.removeWord(normalizedNewPath)) {
           affectedReferencePaths.add(referencePath);
@@ -11290,11 +11629,11 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
   async syncCurrentWord() {
     const file = this.getActiveMarkdownFile();
     if (!file || !this.pathScope.isWordPath(file.path)) {
-      new import_obsidian18.Notice(`${PLUGIN_NAME}: open a word note in the configured word notes folder first.`);
+      new import_obsidian19.Notice(`${PLUGIN_NAME}: open a word note in the configured word notes folder first.`);
       return;
     }
     if (!this.syncService.canSyncFile(file)) {
-      new import_obsidian18.Notice(`${PLUGIN_NAME}: this word note is disabled for Eudic sync.`);
+      new import_obsidian19.Notice(`${PLUGIN_NAME}: this word note is disabled for Eudic sync.`);
       return;
     }
     await this.syncFile(file, { force: true, source: "manual" });
@@ -11311,7 +11650,7 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
   }
   async saveActiveViewForFile(file) {
     const view = this.getActiveMarkdownView();
-    if (!view?.file || (0, import_obsidian18.normalizePath)(view.file.path) !== (0, import_obsidian18.normalizePath)(file.path)) {
+    if (!view?.file || (0, import_obsidian19.normalizePath)(view.file.path) !== (0, import_obsidian19.normalizePath)(file.path)) {
       return;
     }
     await view.save();
@@ -11319,23 +11658,23 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
   async resyncAliasesForCurrentWord() {
     const file = this.getActiveMarkdownFile();
     if (!file || !this.syncService.canSyncFile(file)) {
-      new import_obsidian18.Notice(`${PLUGIN_NAME}: open a word note in the configured word notes folder first.`);
+      new import_obsidian19.Notice(`${PLUGIN_NAME}: open a word note in the configured word notes folder first.`);
       return;
     }
     if (this.syncOrchestrator.isSyncInFlight(file)) {
-      new import_obsidian18.Notice(`${PLUGIN_NAME}: "${file.basename}" is already syncing.`);
+      new import_obsidian19.Notice(`${PLUGIN_NAME}: "${file.basename}" is already syncing.`);
       return;
     }
     this.syncOrchestrator.beginSync(file);
     try {
       const result = await this.syncService.resyncAliases(file);
       this.setWordStatusOverride(file, result.status, result.error ?? null);
-      new import_obsidian18.Notice(getResyncAliasesNoticeText(result));
+      new import_obsidian19.Notice(getResyncAliasesNoticeText(result));
     } catch (error) {
       const message = toErrorMessage7(error);
       const context = this.getDisplayWordContext(file);
       this.setWordStatusOverride(file, context?.effectiveStatus ?? "dirty", message);
-      new import_obsidian18.Notice(`${PLUGIN_NAME}: failed to resync aliases for "${file.basename}": ${message}`);
+      new import_obsidian19.Notice(`${PLUGIN_NAME}: failed to resync aliases for "${file.basename}": ${message}`);
     } finally {
       this.syncOrchestrator.endSync(file);
     }
@@ -11343,17 +11682,17 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
   async deleteCurrentWordNoteInEudic() {
     const file = this.getActiveMarkdownFile();
     if (!file || !this.syncService.canSyncFile(file)) {
-      new import_obsidian18.Notice(`${PLUGIN_NAME}: open a word note in the configured word notes folder first.`);
+      new import_obsidian19.Notice(`${PLUGIN_NAME}: open a word note in the configured word notes folder first.`);
       return;
     }
     const context = this.getDisplayWordContext(file);
     if (!context?.lang) {
-      new import_obsidian18.Notice(`${PLUGIN_NAME}: missing '${FRONTMATTER_KEYS.lang}' in "${file.basename}".`);
+      new import_obsidian19.Notice(`${PLUGIN_NAME}: missing '${FRONTMATTER_KEYS.lang}' in "${file.basename}".`);
       return;
     }
-    const normalizedPath = (0, import_obsidian18.normalizePath)(file.path);
+    const normalizedPath = (0, import_obsidian19.normalizePath)(file.path);
     if (this.syncOrchestrator.isSyncInFlight(file) || this.inFlightDeletePaths.has(normalizedPath)) {
-      new import_obsidian18.Notice(`${PLUGIN_NAME}: "${file.basename}" is busy.`);
+      new import_obsidian19.Notice(`${PLUGIN_NAME}: "${file.basename}" is busy.`);
       return;
     }
     const confirmed = await confirmDeleteEudicNote(
@@ -11374,9 +11713,9 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
       const result = await this.syncService.deleteCurrentWordNote(file);
       this.setWordBodyDirtyOverride(file, null);
       this.refreshUi();
-      new import_obsidian18.Notice(getDeleteNoteNoticeText(result));
+      new import_obsidian19.Notice(getDeleteNoteNoticeText(result));
     } catch (error) {
-      new import_obsidian18.Notice(`${PLUGIN_NAME}: failed to delete the Eudic note: ${toErrorMessage7(error)}`);
+      new import_obsidian19.Notice(`${PLUGIN_NAME}: failed to delete the Eudic note: ${toErrorMessage7(error)}`);
     } finally {
       this.inFlightDeletePaths.delete(normalizedPath);
       this.refreshUi();
@@ -11384,7 +11723,7 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
   }
   async deleteTypedWordNoteInEudic() {
     if (this.typedDeleteInFlight) {
-      new import_obsidian18.Notice(`${PLUGIN_NAME}: a typed Eudic note deletion is already in progress.`);
+      new import_obsidian19.Notice(`${PLUGIN_NAME}: a typed Eudic note deletion is already in progress.`);
       return;
     }
     const selection = await promptDeleteTypedWordNote(this.app, this.syncService.getAvailableWordLanguages());
@@ -11414,9 +11753,9 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
         this.setWordBodyDirtyOverride(file, null);
       }
       this.refreshUi();
-      new import_obsidian18.Notice(getDeleteNoteNoticeText(result));
+      new import_obsidian19.Notice(getDeleteNoteNoticeText(result));
     } catch (error) {
-      new import_obsidian18.Notice(`${PLUGIN_NAME}: failed to delete the Eudic note: ${toErrorMessage7(error)}`);
+      new import_obsidian19.Notice(`${PLUGIN_NAME}: failed to delete the Eudic note: ${toErrorMessage7(error)}`);
     } finally {
       this.typedDeleteInFlight = false;
     }
@@ -11427,9 +11766,9 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
   async refreshEudicStudylists() {
     try {
       const result = await this.refreshStudylistCatalog();
-      new import_obsidian18.Notice(getStudylistCatalogRefreshNoticeText(result), 8e3);
+      new import_obsidian19.Notice(getStudylistCatalogRefreshNoticeText(result), 8e3);
     } catch (error) {
-      new import_obsidian18.Notice(`${PLUGIN_NAME}: failed to refresh Eudic studylists: ${toErrorMessage7(error)}`, 8e3);
+      new import_obsidian19.Notice(`${PLUGIN_NAME}: failed to refresh Eudic studylists: ${toErrorMessage7(error)}`, 8e3);
     }
   }
   async pullStudylistAssignmentsFromEudic() {
@@ -11437,15 +11776,15 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
       await this.ensureAllWordManagedFrontmatter();
       const result = await this.perf.measure("studylist.pullAssignmentsFromEudic", () => this.studylistService.pullAssignmentsFromEudic());
       await this.reconcileWordSyncStatuses(result.updatedFiles);
-      new import_obsidian18.Notice(getStudylistRefreshNoticeText(result), 8e3);
+      new import_obsidian19.Notice(getStudylistRefreshNoticeText(result), 8e3);
     } catch (error) {
-      new import_obsidian18.Notice(`${PLUGIN_NAME}: failed to pull studylist assignments from Eudic: ${toErrorMessage7(error)}`, 8e3);
+      new import_obsidian19.Notice(`${PLUGIN_NAME}: failed to pull studylist assignments from Eudic: ${toErrorMessage7(error)}`, 8e3);
     }
   }
   async pullCurrentWordStudylistAssignmentFromEudic() {
     const file = this.getActiveMarkdownFile();
     if (!file) {
-      new import_obsidian18.Notice(`${PLUGIN_NAME}: open a word note first.`);
+      new import_obsidian19.Notice(`${PLUGIN_NAME}: open a word note first.`);
       return;
     }
     try {
@@ -11468,19 +11807,19 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
       }
       const result = await this.studylistService.pullCurrentWordAssignmentFromEudic(file, status === "dirty");
       await this.reconcileWordSyncStatuses([file]);
-      new import_obsidian18.Notice(
+      new import_obsidian19.Notice(
         `${PLUGIN_NAME}: pulled studylist assignment for "${result.word}" (${result.names.length} list(s), ${result.updated ? "updated" : "unchanged"}).`,
         8e3
       );
     } catch (error) {
-      new import_obsidian18.Notice(`${PLUGIN_NAME}: failed to pull current word studylist assignment from Eudic: ${toErrorMessage7(error)}`, 8e3);
+      new import_obsidian19.Notice(`${PLUGIN_NAME}: failed to pull current word studylist assignment from Eudic: ${toErrorMessage7(error)}`, 8e3);
     }
   }
   async pushAllDirtyStudylistAssignmentsToEudic() {
     await this.ensureAllWordManagedFrontmatter();
     const dirtyFiles = this.studylistService.collectDirtyStudylistWords();
     if (dirtyFiles.length === 0) {
-      new import_obsidian18.Notice(`${PLUGIN_NAME}: no dirty studylist assignments to push.`);
+      new import_obsidian19.Notice(`${PLUGIN_NAME}: no dirty studylist assignments to push.`);
       return;
     }
     await this.pushStudylistAssignmentsWithConfirmation(dirtyFiles, "Push all dirty studylist assignments?");
@@ -11488,7 +11827,7 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
   async pushCurrentWordStudylistAssignmentToEudic() {
     const file = this.getActiveMarkdownFile();
     if (!file) {
-      new import_obsidian18.Notice(`${PLUGIN_NAME}: open a word note first.`);
+      new import_obsidian19.Notice(`${PLUGIN_NAME}: open a word note first.`);
       return;
     }
     await this.ensureWordManagedFrontmatterForSync(file);
@@ -11496,10 +11835,10 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
     if (!pushFile) {
       const lastError = this.studylistService.getCurrentWordStudylistLastError(file);
       if (lastError) {
-        new import_obsidian18.Notice(`${PLUGIN_NAME}: cannot push studylist assignment: ${lastError}`, 8e3);
+        new import_obsidian19.Notice(`${PLUGIN_NAME}: cannot push studylist assignment: ${lastError}`, 8e3);
         return;
       }
-      new import_obsidian18.Notice(`${PLUGIN_NAME}: current word has no pushable studylist assignment.`);
+      new import_obsidian19.Notice(`${PLUGIN_NAME}: current word has no pushable studylist assignment.`);
       return;
     }
     await this.pushStudylistAssignmentsWithConfirmation([pushFile], `Push studylist assignment for "${pushFile.basename}"?`);
@@ -11508,7 +11847,7 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
     try {
       const preview = await this.studylistService.previewPush(files);
       if (preview.total === 0) {
-        new import_obsidian18.Notice(`${PLUGIN_NAME}: no pushable studylist assignments.`);
+        new import_obsidian19.Notice(`${PLUGIN_NAME}: no pushable studylist assignments.`);
         return;
       }
       if (preview.added + preview.removed > 0) {
@@ -11529,9 +11868,9 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
       }
       const result = await this.studylistService.pushAssignments(preview.files);
       await this.reconcileWordSyncStatuses(preview.files);
-      new import_obsidian18.Notice(getStudylistPushNoticeText(result), 8e3);
+      new import_obsidian19.Notice(getStudylistPushNoticeText(result), 8e3);
     } catch (error) {
-      new import_obsidian18.Notice(`${PLUGIN_NAME}: failed to push studylist assignments: ${toErrorMessage7(error)}`, 8e3);
+      new import_obsidian19.Notice(`${PLUGIN_NAME}: failed to push studylist assignments: ${toErrorMessage7(error)}`, 8e3);
     }
   }
   async reconcileWordSyncStatuses(files) {
@@ -11553,51 +11892,51 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
     try {
       await this.ensureAllWordManagedFrontmatter();
       const updatedWords = await this.perf.measure("studylist.rebuildLocalMetadata", () => this.studylistService.rebuildLocalMetadata());
-      new import_obsidian18.Notice(`${PLUGIN_NAME}: repaired word properties and rebuilt local studylist metadata for ${updatedWords} word(s).`);
+      new import_obsidian19.Notice(`${PLUGIN_NAME}: repaired word properties and rebuilt local studylist metadata for ${updatedWords} word(s).`);
     } catch (error) {
-      new import_obsidian18.Notice(`${PLUGIN_NAME}: failed to rebuild local studylist metadata: ${toErrorMessage7(error)}`, 8e3);
+      new import_obsidian19.Notice(`${PLUGIN_NAME}: failed to rebuild local studylist metadata: ${toErrorMessage7(error)}`, 8e3);
     }
   }
   async repairStudylistNamesIdsForAllWordNotes() {
     try {
       await this.ensureAllWordManagedFrontmatter();
       const result = await this.perf.measure("studylist.repairNamesIds", () => this.studylistService.repairNamesIdsForAllWords());
-      new import_obsidian18.Notice(
+      new import_obsidian19.Notice(
         `${PLUGIN_NAME}: Studylist names/ids repair complete: ${result.updated} updated, ${result.unresolved} unresolved. No Eudic cloud changes were made.`,
         8e3
       );
       this.refreshUi();
     } catch (error) {
-      new import_obsidian18.Notice(`${PLUGIN_NAME}: failed to repair studylist names/ids: ${toErrorMessage7(error)}`, 8e3);
+      new import_obsidian19.Notice(`${PLUGIN_NAME}: failed to repair studylist names/ids: ${toErrorMessage7(error)}`, 8e3);
     }
   }
   async copyManagedUrlForCurrentNote() {
     const file = this.getActiveMarkdownFile();
     if (!file) {
-      new import_obsidian18.Notice(`${PLUGIN_NAME}: open a managed word or reference note first.`);
+      new import_obsidian19.Notice(`${PLUGIN_NAME}: open a managed word or reference note first.`);
       return;
     }
     try {
       const url = await this.getManagedUrlForFile(file);
       if (!url) {
-        new import_obsidian18.Notice(`${PLUGIN_NAME}: open a managed word or reference note first.`);
+        new import_obsidian19.Notice(`${PLUGIN_NAME}: open a managed word or reference note first.`);
         return;
       }
       await copyTextToClipboard(url);
-      new import_obsidian18.Notice(`${PLUGIN_NAME}: copied managed URL for "${file.basename}".`);
+      new import_obsidian19.Notice(`${PLUGIN_NAME}: copied managed URL for "${file.basename}".`);
     } catch (error) {
-      new import_obsidian18.Notice(`${PLUGIN_NAME}: failed to copy managed URL: ${toErrorMessage7(error)}`);
+      new import_obsidian19.Notice(`${PLUGIN_NAME}: failed to copy managed URL: ${toErrorMessage7(error)}`);
     }
   }
   async formatCurrentEudicNoteBoldMarkers() {
     const view = this.getActiveMarkdownView();
     const file = view?.file ?? null;
     if (!view || !file || !this.canFormatBoldMarkers(file)) {
-      new import_obsidian18.Notice(`${PLUGIN_NAME}: open a managed word or reference note first.`);
+      new import_obsidian19.Notice(`${PLUGIN_NAME}: open a managed word or reference note first.`);
       return;
     }
     if (this.settings.boldMarkers.length === 0) {
-      new import_obsidian18.Notice(`${PLUGIN_NAME}: no bold markers are configured.`);
+      new import_obsidian19.Notice(`${PLUGIN_NAME}: no bold markers are configured.`);
       return;
     }
     let changedNotes = 0;
@@ -11626,11 +11965,11 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
     }
     if (changedNotes === 0) {
       const noChangeTarget = this.pathScope.isWordPath(file.path) ? `"${file.basename}" or its linked references` : `"${file.basename}"`;
-      new import_obsidian18.Notice(`${PLUGIN_NAME}: no bold markers to format in ${noChangeTarget}.`);
+      new import_obsidian19.Notice(`${PLUGIN_NAME}: no bold markers to format in ${noChangeTarget}.`);
       return;
     }
     const referenceSummary = this.pathScope.isWordPath(file.path) ? `, including ${referenceNotesChanged} linked reference note(s)` : "";
-    new import_obsidian18.Notice(
+    new import_obsidian19.Notice(
       `${PLUGIN_NAME}: formatted ${replacements} bold marker(s) in ${changedNotes} note(s)${referenceSummary}.`,
       8e3
     );
@@ -11638,7 +11977,7 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
   }
   async formatAllEudicNoteBoldMarkers() {
     if (this.settings.boldMarkers.length === 0) {
-      new import_obsidian18.Notice(`${PLUGIN_NAME}: no bold markers are configured.`);
+      new import_obsidian19.Notice(`${PLUGIN_NAME}: no bold markers are configured.`);
       return;
     }
     let changed = 0;
@@ -11658,7 +11997,7 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
       changed += 1;
       replacements += result.replacements;
     }
-    new import_obsidian18.Notice(
+    new import_obsidian19.Notice(
       `${PLUGIN_NAME}: formatted ${replacements} bold marker(s) in ${changed} note(s), skipped ${skipped} unchanged note(s).`,
       8e3
     );
@@ -11692,7 +12031,7 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
   async syncCurrentReferenceWords() {
     const file = this.getActiveMarkdownFile();
     if (!file || !this.pathScope.isReferencePath(file.path)) {
-      new import_obsidian18.Notice(`${PLUGIN_NAME}: open a Reference note in the configured Reference folder first.`);
+      new import_obsidian19.Notice(`${PLUGIN_NAME}: open a Reference note in the configured Reference folder first.`);
       return;
     }
     await this.syncWordsReferencingReference(file);
@@ -11706,18 +12045,18 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
   }
   async syncWordsReferencingReference(referenceFile) {
     if (referenceFile.extension !== "md" || !this.pathScope.isReferencePath(referenceFile.path)) {
-      new import_obsidian18.Notice(`${PLUGIN_NAME}: select a Reference note in the configured Reference folder first.`);
+      new import_obsidian19.Notice(`${PLUGIN_NAME}: select a Reference note in the configured Reference folder first.`);
       return;
     }
     try {
       const lookup = await this.referenceIndex.findWordsReferencingWithFallback(referenceFile.path, { forceScan: true });
       const selection = this.getReferenceSyncTargetSelection(lookup.wordPaths);
       if (selection.referenced === 0) {
-        new import_obsidian18.Notice(`${PLUGIN_NAME}: no word notes reference "${referenceFile.basename}".`);
+        new import_obsidian19.Notice(`${PLUGIN_NAME}: no word notes reference "${referenceFile.basename}".`);
         return;
       }
       if (selection.runnableFiles.length === 0) {
-        new import_obsidian18.Notice(
+        new import_obsidian19.Notice(
           `${PLUGIN_NAME}: no available word notes to sync for "${referenceFile.basename}" (unavailable ${selection.unavailable}, already syncing ${selection.alreadySyncing}).`,
           8e3
         );
@@ -11747,7 +12086,7 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
       const finalSelection = this.getReferenceSyncTargetSelection(lookup.wordPaths);
       const execution = await this.runWordSyncBatch(finalSelection.runnableFiles, "sync.currentReferenceWords");
       const batchResult = execution.batchResult;
-      new import_obsidian18.Notice(
+      new import_obsidian19.Notice(
         `${getReferenceSyncCompletionNotice({
           checked: batchResult?.total ?? 0,
           uploaded: batchResult?.uploaded ?? 0,
@@ -11761,7 +12100,7 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
     } catch (error) {
       const message = toErrorMessage7(error);
       console.error(`${PLUGIN_NAME}: failed to sync words referencing ${referenceFile.path}`, error);
-      new import_obsidian18.Notice(`${PLUGIN_NAME}: failed to sync words referencing "${referenceFile.basename}": ${message}`, 8e3);
+      new import_obsidian19.Notice(`${PLUGIN_NAME}: failed to sync words referencing "${referenceFile.basename}": ${message}`, 8e3);
     }
   }
   async runWordSyncBatch(files, performanceLabel) {
@@ -11791,7 +12130,7 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
       progressText.textContent = `${PLUGIN_NAME}: stopping after the current item\u2026 `;
     });
     progressFragment.append(progressText, cancelButton);
-    const progressNotice = new import_obsidian18.Notice(progressFragment, 0);
+    const progressNotice = new import_obsidian19.Notice(progressFragment, 0);
     try {
       const batchResult = await this.perf.measure(performanceLabel, () => this.syncService.syncWords(batchFiles, {
         signal: abortController.signal,
@@ -11824,56 +12163,184 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
     const collectedDirtyWords = await this.syncService.collectDirtyWords();
     const dirtyWords = collectedDirtyWords.filter((file) => !this.syncOrchestrator.isSyncInFlight(file));
     if (collectedDirtyWords.length === 0) {
-      new import_obsidian18.Notice(`${PLUGIN_NAME}: no dirty words to sync.`);
+      new import_obsidian19.Notice(`${PLUGIN_NAME}: no dirty words to sync.`);
       return;
     }
     if (dirtyWords.length === 0) {
-      new import_obsidian18.Notice(`${PLUGIN_NAME}: all dirty words are already syncing.`);
+      new import_obsidian19.Notice(`${PLUGIN_NAME}: all dirty words are already syncing.`);
       return;
     }
     const execution = await this.runWordSyncBatch(dirtyWords, "sync.allDirtyWords");
     const batchResult = execution.batchResult;
     if (!batchResult) {
-      new import_obsidian18.Notice(`${PLUGIN_NAME}: all dirty words are already syncing.`);
+      new import_obsidian19.Notice(`${PLUGIN_NAME}: all dirty words are already syncing.`);
       return;
     }
     const aliasSummary = batchResult.aliasUploaded > 0 ? ` aliases updated ${batchResult.aliasUploaded}.` : " aliases unchanged.";
     const canceledSummary = batchResult.canceled ? ` canceled before start ${batchResult.canceled}.` : "";
     const summary = `${PLUGIN_NAME}: processed ${batchResult.total} dirty word(s), uploaded ${batchResult.uploaded}, unchanged ${batchResult.skipped}, failed ${batchResult.failed}.${aliasSummary}${canceledSummary}`;
-    new import_obsidian18.Notice(summary, 8e3);
+    new import_obsidian19.Notice(summary, 8e3);
+  }
+  queueInitialRootIndex() {
+    this.rootOpportunities.clear();
+    for (const file of this.getManagedRootEntries()) this.rootIndexUpdates.add(file);
+    this.scheduleRootOpportunityCheck();
+  }
+  queueRootIndexUpdate(file) {
+    this.rootIndexUpdates.add(file);
+    this.scheduleRootOpportunityCheck();
+  }
+  queueNewRootWord(file) {
+    if (this.rootDetectionReady && this.settings.notifyNewWordRootMatches) {
+      this.newRootWords.set(file, Date.now());
+      this.scheduleRootOpportunityCheck();
+    }
+  }
+  scheduleRootOpportunityCheck(delay2 = 1e3) {
+    if (!this.rootDetectionReady || this.isUnloaded) return;
+    window.clearTimeout(this.rootIndexTimer);
+    this.rootIndexTimer = window.setTimeout(() => {
+      if (this.rootIndexFlush) {
+        this.scheduleRootOpportunityCheck();
+        return;
+      }
+      this.rootIndexFlush = this.flushRootOpportunities().catch((error) => console.warn(PLUGIN_NAME, error)).finally(() => {
+        this.rootIndexFlush = void 0;
+      });
+    }, delay2);
+  }
+  async flushRootOpportunities() {
+    while (this.rootIndexUpdates.size && !this.isUnloaded) {
+      const updates = [...this.rootIndexUpdates];
+      this.rootIndexUpdates.clear();
+      for (const file of updates) {
+        if (this.app.vault.getFileByPath(file.path) !== file || !this.pathScope.isReferencePath(file.path) || getReferenceType(getFrontmatter(this.app, file)) !== "root") {
+          this.rootOpportunities.remove(file.path);
+          continue;
+        }
+        try {
+          const markdown = await this.app.vault.cachedRead(file);
+          if (this.app.vault.getFileByPath(file.path) === file) this.rootOpportunities.update(file, markdown);
+        } catch {
+          this.rootOpportunities.remove(file.path);
+        }
+      }
+    }
+    const matched = /* @__PURE__ */ new Set();
+    let words = 0;
+    let retry = false;
+    for (const [file, queuedAt] of this.newRootWords) {
+      if (this.isUnloaded || !this.settings.notifyNewWordRootMatches || this.app.vault.getFileByPath(file.path) !== file || !this.pathScope.isWordPath(file.path) || isWordSyncExplicitlyDisabled(this.app, file)) {
+        this.newRootWords.delete(file);
+        continue;
+      }
+      const key = getConfiguredWord(getFrontmatter(this.app, file), file);
+      const found = this.rootOpportunities.find(key);
+      if (found.length) {
+        for (const root of found) matched.add(root);
+        words += 1;
+      } else if (Date.now() - queuedAt < 15e3) {
+        retry = true;
+        continue;
+      }
+      this.newRootWords.delete(file);
+    }
+    if (retry) this.scheduleRootOpportunityCheck(2e3);
+    if (!matched.size || this.isUnloaded) return;
+    const fragment = document.createDocumentFragment();
+    fragment.appendText(`${PLUGIN_NAME}: ${words} new Word Entry(s) match ${matched.size} Root Entry(s). `);
+    const button = fragment.createEl("button", { text: "Review matches" });
+    const notice = new import_obsidian19.Notice(fragment, 12e3);
+    button.onclick = () => {
+      notice.hide();
+      this.chooseRootEntries([...matched].filter((root) => this.app.vault.getFileByPath(root.path) === root));
+    };
+  }
+  openAllRootEntries() {
+    this.managedFiles.rebuild();
+    this.queueInitialRootIndex();
+    this.chooseRootEntries(this.getManagedRootEntries());
+  }
+  getManagedRootEntries() {
+    return this.managedFiles.getReferenceFiles().filter((file) => getReferenceType(getFrontmatter(this.app, file)) === "root");
+  }
+  chooseRootEntries(files) {
+    if (!files.length) {
+      new import_obsidian19.Notice(`${PLUGIN_NAME}: No managed Root Entries found.`);
+      return;
+    }
+    if (this.reconcilingRootEntry) return;
+    const modal = new import_obsidian19.Modal(this.app);
+    const selected = new Set(files);
+    modal.setTitle("Choose Root Entries to preview");
+    const controls = modal.contentEl.createDiv();
+    const toggleAll = controls.createEl("button", { text: "Clear selection" });
+    const preview = controls.createEl("button", { text: "Preview selected" });
+    const inputs = [];
+    const list = modal.contentEl.createDiv();
+    for (const file of files) {
+      const row = list.createEl("label");
+      row.style.display = "block";
+      const input = row.createEl("input", { type: "checkbox" });
+      input.checked = true;
+      inputs.push(input);
+      row.appendText(file.path);
+      input.onchange = () => {
+        if (input.checked) selected.add(file);
+        else selected.delete(file);
+        preview.disabled = !selected.size;
+        toggleAll.setText(selected.size ? "Clear selection" : "Select all");
+      };
+    }
+    toggleAll.onclick = () => {
+      const checked = !selected.size;
+      for (const [index, input] of inputs.entries()) {
+        input.checked = checked;
+        input.onchange?.(new Event("change"));
+      }
+    };
+    preview.onclick = () => {
+      modal.close();
+      void this.reconcileRootEntries([...selected]);
+    };
+    modal.open();
   }
   async reconcileRootEntry(file) {
+    await this.reconcileRootEntries([file]);
+  }
+  async reconcileRootEntries(roots, candidate, acknowledge) {
     if (this.reconcilingRootEntry) {
-      new import_obsidian18.Notice(`${PLUGIN_NAME}: a Root Entry preview or update is already open.`);
+      new import_obsidian19.Notice(`${PLUGIN_NAME}: a Root Entry preview or update is already open.`);
       return;
     }
     this.reconcilingRootEntry = true;
+    const changed = [];
     try {
-      const plan = await planRootReconcile(
-        this.app,
-        this.pathScope,
-        file,
-        this.app.vault.getMarkdownFiles().filter((note) => this.pathScope.isWordPath(note.path))
-      );
-      const changedWords = plan.words.filter((note) => note.before !== note.after);
-      const changes = changedWords.length + Number(plan.root.before !== plan.root.after);
-      const lines = [
-        `${changes} file(s) to update, ${plan.addedCog} shared Cog. link(s) to add, ${plan.deduplicatedCog} duplicate(s) to remove.`,
-        `${plan.migratedMorph} Morph. block(s) to move and ${plan.reusedMorph} to reuse.`,
-        ...plan.pending.length ? [`Kept in source or missing Word Entry \xB7 ${plan.pending.join(", ")}`] : [],
-        ...plan.conflicts.map((conflict) => `Skipped \xB7 ${conflict}`)
-      ];
-      if (!changes && !plan.pending.length && !plan.conflicts.length) {
-        new import_obsidian18.Notice(`${PLUGIN_NAME}: Root Entry is already reconciled.`);
-        return;
+      const wordFiles = this.managedFiles.getWordFiles();
+      const wordChanges = /* @__PURE__ */ new Map();
+      const rootChanges = [];
+      const rootPaths = new Set(roots.map((file) => file.path));
+      const batch = roots.length > 1 ? await planRootReconcileBatch(this.app, this.pathScope, roots, wordFiles) : { plans: [await planRootReconcile(this.app, this.pathScope, roots[0], wordFiles, { candidate })], errors: [] };
+      const lines = [...batch.errors];
+      for (const plan of batch.plans) {
+        rootChanges.push(plan.root);
+        for (const note of plan.words) {
+          const previous = wordChanges.get(note.path);
+          wordChanges.set(note.path, { ...note, before: previous?.before ?? note.before });
+        }
+        lines.push(`${plan.root.file.basename} \xB7 ${plan.addedCog} Cog. links to add, ${plan.deduplicatedCog} duplicates to remove, ${plan.migratedMorph} Morph. blocks to move, ${plan.reusedMorph} to reuse.`);
+        if (plan.pending.length) lines.push(`Kept in source or missing Word Entry \xB7 ${plan.pending.join(", ")}`);
+        lines.push(...plan.conflicts.map((conflict) => `Skipped \xB7 ${conflict}`));
       }
-      const confirmed = await confirmEudicAction(
+      const edits = [...wordChanges.values(), ...rootChanges].filter((note) => note.before !== note.after);
+      const changes = edits.length;
+      const confirmation = confirmEudicAction(
         this.app,
-        `Reconcile ${file.basename}`,
-        lines,
+        roots.length === 1 ? `Reconcile ${roots[0].basename}` : "Reconcile Root Entries",
+        [`${changes} file(s) to update.`, ...lines],
         changes ? "Apply changes" : "Done",
         (container) => {
-          for (const note of [...changedWords, plan.root].filter((candidate) => candidate.before !== candidate.after)) {
+          for (const note of edits) {
             const details = container.createEl("details");
             details.createEl("summary", { text: note.path });
             const before = note.before.split(/\r?\n/);
@@ -11894,9 +12361,10 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
           }
         }
       );
-      if (!confirmed || !changes) return;
+      if (acknowledge) await acknowledge().catch((error) => console.warn(PLUGIN_NAME, error));
+      if (!await confirmation || !changes) return;
       const assertAvailable = (target, path, before, after = before) => {
-        if (this.isUnloaded || this.app.vault.getFileByPath(path) !== target || target !== file && !this.pathScope.isWordPath(path) || target === file && !this.pathScope.isReferencePath(path)) {
+        if (this.isUnloaded || this.app.vault.getFileByPath(path) !== target || !this.pathScope.isWordPath(path) && !this.pathScope.isReferencePath(path)) {
           throw new Error(`File or managed folder changed. Run the preview again \xB7 ${path}`);
         }
         if (this.isSyncInFlight(target)) {
@@ -11905,7 +12373,7 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
         const normalize = (value) => value.replace(/\r\n/g, "\n");
         for (const leaf of this.app.workspace.getLeavesOfType("markdown")) {
           const view = leaf.view;
-          if (view instanceof import_obsidian18.MarkdownView && view.file?.path === path) {
+          if (view instanceof import_obsidian19.MarkdownView && view.file?.path === path) {
             const value = normalize(view.editor.getValue());
             if (value !== normalize(before) && value !== normalize(after)) {
               throw new Error(`Save or close the changed editor, then run the preview again \xB7 ${path}`);
@@ -11913,12 +12381,18 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
           }
         }
       };
-      const result = await applyRootReconcile(plan, {
-        assertCurrent: async (note, expected) => {
-          const disk = await this.app.vault.read(note.file);
-          assertAvailable(note.file, note.path, note.before, expected);
-          if (disk !== expected) throw new Error(`The file changed. Run the preview again \xB7 ${note.path}`);
-        },
+      const assertCurrent = async (note, expected) => {
+        const disk = await this.app.vault.read(note.file);
+        assertAvailable(note.file, note.path, note.before, expected);
+        if (disk !== expected) throw new Error(`The file changed. Run the preview again \xB7 ${note.path}`);
+      };
+      for (const note of [...wordChanges.values(), ...rootChanges]) await assertCurrent(note, note.before);
+      if (!this.manifest.dir) throw new Error("Plugin data directory is unavailable for the recovery copy.");
+      const stamp = (/* @__PURE__ */ new Date()).toISOString().replace(/[:.]/g, "-");
+      const recovery = `${this.manifest.dir}/root-reconcile-${stamp}.json`;
+      await this.app.vault.adapter.write(recovery, JSON.stringify(edits.map(({ path, before, after }) => ({ path, before, after }))));
+      const result = await applyRootReconcileChanges([...wordChanges.values()], rootChanges, {
+        assertCurrent,
         write: async (note) => {
           let suppressed = false;
           try {
@@ -11935,10 +12409,13 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
           }
         }
       });
+      changed.push(...result.changed);
+      const applyError = result.error;
       const maintenanceErrors = [];
-      for (const note of result.changed) {
+      for (const note of changed) {
         try {
-          if (note.file === file) {
+          if (rootPaths.has(note.path)) {
+            this.queueRootIndexUpdate(note.file);
             this.invalidateSemanticReferenceCaches([note.path]);
             continue;
           }
@@ -11948,16 +12425,17 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
             const update = await this.managedIndexCoordinator.updateWord(note.file, current);
             this.scheduleReferenceUsageRefresh(update.affectedReferencePaths);
             if (!update.disabled) await this.markWordDirtyWithAutomaticDeferral(note.file);
-            this.wordSyncSignatures.set((0, import_obsidian18.normalizePath)(note.path), getWordSyncSignature(current));
+            this.wordSyncSignatures.set((0, import_obsidian19.normalizePath)(note.path), getWordSyncSignature(current));
           });
         } catch (error) {
           maintenanceErrors.push(`${note.path} \xB7 ${toErrorMessage7(error)}`);
         }
       }
       this.refreshUi();
-      new import_obsidian18.Notice(`${PLUGIN_NAME}: updated ${result.changed.length} of ${changes} file(s).` + (result.error ? ` ${result.error}` : "") + (maintenanceErrors.length ? ` Index or status refresh incomplete \xB7 ${maintenanceErrors.join(" \xB7 ")}` : ""), 12e3);
+      const remaining = edits.slice(changed.length).map((note) => note.path);
+      new import_obsidian19.Notice(`${PLUGIN_NAME}: updated ${changed.length} of ${changes} file(s).` + (applyError ? ` ${applyError} \xB7 Remaining: ${remaining.join(", ")} \xB7 Recovery: ${recovery}` : "") + (maintenanceErrors.length ? ` Index or status refresh incomplete \xB7 ${maintenanceErrors.join(" \xB7 ")}` : ""), 12e3);
     } catch (error) {
-      new import_obsidian18.Notice(`${PLUGIN_NAME}: ${toErrorMessage7(error)}`);
+      new import_obsidian19.Notice(`${PLUGIN_NAME}: ${toErrorMessage7(error)}`);
     } finally {
       this.reconcilingRootEntry = false;
     }
@@ -11966,7 +12444,7 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
     await this.withActiveWordView(async (view) => {
       const result = await this.referenceNoteService.createReferenceFromSelection(view);
       await view.save();
-      new import_obsidian18.Notice(`${PLUGIN_NAME}: created ${result.createdCount} reference from the current selection.`);
+      new import_obsidian19.Notice(`${PLUGIN_NAME}: created ${result.createdCount} reference from the current selection.`);
       this.refreshUi();
     });
   }
@@ -11974,7 +12452,7 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
     await this.withActiveWordView(async (view) => {
       const result = await this.referenceNoteService.createReferenceFromCurrentParagraph(view);
       await view.save();
-      new import_obsidian18.Notice(`${PLUGIN_NAME}: created ${result.createdCount} reference from the current paragraph.`);
+      new import_obsidian19.Notice(`${PLUGIN_NAME}: created ${result.createdCount} reference from the current paragraph.`);
       this.refreshUi();
     });
   }
@@ -11982,11 +12460,11 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
     await this.withActiveWordView(async (view) => {
       const result = await this.referenceNoteService.extractPendingReferences(view);
       if (!result.changed) {
-        new import_obsidian18.Notice(`${PLUGIN_NAME}: no pending reference blocks found.`);
+        new import_obsidian19.Notice(`${PLUGIN_NAME}: no pending reference blocks found.`);
         return;
       }
       await view.save();
-      new import_obsidian18.Notice(`${PLUGIN_NAME}: extracted ${result.createdCount} pending reference(s).`);
+      new import_obsidian19.Notice(`${PLUGIN_NAME}: extracted ${result.createdCount} pending reference(s).`);
       this.refreshUi();
     });
   }
@@ -11994,7 +12472,7 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
     await this.withActiveWordView(async (view) => {
       const result = await this.referenceNoteService.extractCurrentEudicBlockToReference(view);
       await view.save();
-      new import_obsidian18.Notice(`${PLUGIN_NAME}: extracted ${result.createdCount} Eudic block reference.`);
+      new import_obsidian19.Notice(`${PLUGIN_NAME}: extracted ${result.createdCount} Eudic block reference.`);
       this.refreshUi();
     });
   }
@@ -12012,7 +12490,7 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
       }
       view.editor.replaceSelection(buildEudicBlock(kind, body), "eudic-sync");
       await view.save();
-      new import_obsidian18.Notice(`${PLUGIN_NAME}: wrapped the current selection as an "${kind}" Eudic block.`);
+      new import_obsidian19.Notice(`${PLUGIN_NAME}: wrapped the current selection as an "${kind}" Eudic block.`);
       this.refreshUi();
     });
   }
@@ -12028,7 +12506,7 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
       editor.replaceRange(insertion.insertText, insertion.from, insertion.to, "eudic-sync");
       editor.setCursor(insertion.cursor);
       editor.focus();
-      new import_obsidian18.Notice(`${PLUGIN_NAME}: inserted a new Eudic block. Type the Eudic block kind after kind=.`);
+      new import_obsidian19.Notice(`${PLUGIN_NAME}: inserted a new Eudic block. Type the Eudic block kind after kind=.`);
       this.refreshUi();
     });
   }
@@ -12049,30 +12527,30 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
     const view = this.getActiveMarkdownView();
     const file = view?.file ?? null;
     if (!view || !file || !this.canFormatBoldMarkers(file)) {
-      new import_obsidian18.Notice(`${PLUGIN_NAME}: open a managed word or reference note first.`);
+      new import_obsidian19.Notice(`${PLUGIN_NAME}: open a managed word or reference note first.`);
       return;
     }
     try {
       await run(view, file);
     } catch (error) {
-      new import_obsidian18.Notice(`${PLUGIN_NAME}: ${toErrorMessage7(error)}`);
+      new import_obsidian19.Notice(`${PLUGIN_NAME}: ${toErrorMessage7(error)}`);
     }
   }
   async withActiveWordView(run) {
     const view = this.getActiveMarkdownView();
     const file = view?.file ?? null;
     if (!view || !file || !this.syncService.canSyncFile(file)) {
-      new import_obsidian18.Notice(`${PLUGIN_NAME}: open a word note in the configured word notes folder first.`);
+      new import_obsidian19.Notice(`${PLUGIN_NAME}: open a word note in the configured word notes folder first.`);
       return;
     }
     try {
       await run(view, file);
     } catch (error) {
-      new import_obsidian18.Notice(`${PLUGIN_NAME}: ${toErrorMessage7(error)}`);
+      new import_obsidian19.Notice(`${PLUGIN_NAME}: ${toErrorMessage7(error)}`);
     }
   }
   getActiveMarkdownView() {
-    return this.app.workspace.getActiveViewOfType(import_obsidian18.MarkdownView);
+    return this.app.workspace.getActiveViewOfType(import_obsidian19.MarkdownView);
   }
   getActiveMarkdownFile() {
     const view = this.getActiveMarkdownView();
@@ -12083,7 +12561,7 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
     if (!file || !this.syncService.canSyncFile(file)) {
       return null;
     }
-    return (0, import_obsidian18.normalizePath)(file.path);
+    return (0, import_obsidian19.normalizePath)(file.path);
   }
   handleActiveWordChanged() {
     const activeFile = this.getActiveMarkdownFile();
@@ -12110,24 +12588,24 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
     const paths = /* @__PURE__ */ new Set();
     for (const leaf of this.app.workspace.getLeavesOfType("markdown")) {
       const view = leaf.view;
-      if (view instanceof import_obsidian18.MarkdownView && view.file) {
-        paths.add((0, import_obsidian18.normalizePath)(view.file.path));
+      if (view instanceof import_obsidian19.MarkdownView && view.file) {
+        paths.add((0, import_obsidian19.normalizePath)(view.file.path));
       }
     }
     return paths;
   }
   getOpenMarkdownViewForFile(file) {
-    const normalizedPath = (0, import_obsidian18.normalizePath)(file.path);
+    const normalizedPath = (0, import_obsidian19.normalizePath)(file.path);
     for (const leaf of this.app.workspace.getLeavesOfType("markdown")) {
       const view = leaf.view;
-      if (view instanceof import_obsidian18.MarkdownView && view.file && (0, import_obsidian18.normalizePath)(view.file.path) === normalizedPath) {
+      if (view instanceof import_obsidian19.MarkdownView && view.file && (0, import_obsidian19.normalizePath)(view.file.path) === normalizedPath) {
         return view;
       }
     }
     return null;
   }
   isMarkdownFileOpen(file) {
-    return this.getOpenMarkdownFilePaths().has((0, import_obsidian18.normalizePath)(file.path));
+    return this.getOpenMarkdownFilePaths().has((0, import_obsidian19.normalizePath)(file.path));
   }
   refreshUi() {
     this.vaultEventController.refreshUi();
@@ -12172,7 +12650,7 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
     this.setWordBodyStatusOverride(file, "dirty", lastError);
   }
   getWordDirtySignatureDecision(path, nextSignature) {
-    const normalizedPath = (0, import_obsidian18.normalizePath)(path);
+    const normalizedPath = (0, import_obsidian19.normalizePath)(path);
     return resolveWordDirtySignatureDecision({
       cleanSignature: this.wordCleanSyncSignatures.get(normalizedPath),
       previousSignature: this.wordSyncSignatures.get(normalizedPath),
@@ -12180,7 +12658,7 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
     });
   }
   markOpenEditorWordBodyDirty(file, editor, lastError, options = {}) {
-    const normalizedPath = (0, import_obsidian18.normalizePath)(file.path);
+    const normalizedPath = (0, import_obsidian19.normalizePath)(file.path);
     const patch = buildSyncStatusPatch(editor.getValue(), "dirty");
     try {
       applySyncStatusPatchToEditor(editor, "dirty");
@@ -12214,7 +12692,7 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
     }
   }
   clearAutoWordBodyDirty(file, editor) {
-    const normalizedPath = (0, import_obsidian18.normalizePath)(file.path);
+    const normalizedPath = (0, import_obsidian19.normalizePath)(file.path);
     this.clearPendingOpenWordBodyWrite(normalizedPath);
     if (this.restorableEditorBodyDirtyPaths.has(normalizedPath)) {
       if (this.nonRestorableBodyDirtyPaths.has(normalizedPath)) {
@@ -12242,7 +12720,7 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
     this.refreshUi();
   }
   releaseWordStatusOverridesIfMetadataCaughtUp(file) {
-    const normalizedPath = (0, import_obsidian18.normalizePath)(file.path);
+    const normalizedPath = (0, import_obsidian19.normalizePath)(file.path);
     const override = this.wordStatusOverrides.get(normalizedPath);
     const context = this.syncService.getWordContext(file);
     if (!override || !context) {
@@ -12256,7 +12734,7 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
     }
   }
   clearWordStatusOverride(path) {
-    const normalizedPath = (0, import_obsidian18.normalizePath)(path);
+    const normalizedPath = (0, import_obsidian19.normalizePath)(path);
     this.autoBodyDirtyPaths.delete(normalizedPath);
     this.restorableEditorBodyDirtyPaths.delete(normalizedPath);
     this.nonRestorableBodyDirtyPaths.delete(normalizedPath);
@@ -12273,7 +12751,7 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
     return changed;
   }
   trimPendingOpenWordStatusWrite(path) {
-    const normalizedPath = (0, import_obsidian18.normalizePath)(path);
+    const normalizedPath = (0, import_obsidian19.normalizePath)(path);
     const pending = this.pendingOpenWordStatusWrites.get(normalizedPath);
     if (!pending) {
       return;
@@ -12283,7 +12761,7 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
     }
   }
   clearPendingOpenWordBodyWrite(path) {
-    const normalizedPath = (0, import_obsidian18.normalizePath)(path);
+    const normalizedPath = (0, import_obsidian19.normalizePath)(path);
     const pending = this.pendingOpenWordStatusWrites.get(normalizedPath);
     if (!pending) {
       return;
@@ -12293,12 +12771,12 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
     this.trimPendingOpenWordStatusWrite(normalizedPath);
   }
   clearPendingOpenWordStatusWrite(path) {
-    const normalizedPath = (0, import_obsidian18.normalizePath)(path);
+    const normalizedPath = (0, import_obsidian19.normalizePath)(path);
     this.pendingOpenWordStatusWrites.delete(normalizedPath);
     this.flushingOpenWordStatusWritePaths.delete(normalizedPath);
   }
   hasPendingOpenWordBodyWrite(path) {
-    return this.pendingOpenWordStatusWrites.get((0, import_obsidian18.normalizePath)(path))?.bodyDirty === true;
+    return this.pendingOpenWordStatusWrites.get((0, import_obsidian19.normalizePath)(path))?.bodyDirty === true;
   }
   clearEditorChangeTimers() {
     for (const timer of this.editorChangeTimers.values()) {
@@ -12315,7 +12793,7 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
     }
   }
   async flushPendingWordStatusWriteByPath(path) {
-    const normalizedPath = (0, import_obsidian18.normalizePath)(path);
+    const normalizedPath = (0, import_obsidian19.normalizePath)(path);
     const file = this.managedFiles.getFile(normalizedPath) ?? this.app.vault.getFileByPath(normalizedPath);
     if (!file) {
       this.clearPendingOpenWordStatusWrite(normalizedPath);
@@ -12324,7 +12802,7 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
     await this.flushPendingWordStatusWrite(file);
   }
   async flushPendingWordStatusWrite(file) {
-    const normalizedPath = (0, import_obsidian18.normalizePath)(file.path);
+    const normalizedPath = (0, import_obsidian19.normalizePath)(file.path);
     const pending = this.pendingOpenWordStatusWrites.get(normalizedPath);
     if (!pending) {
       return;
@@ -12375,7 +12853,7 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
     if (!this.settings.enableAutoSyncWordOnLeave) {
       return;
     }
-    const normalizedPath = (0, import_obsidian18.normalizePath)(path);
+    const normalizedPath = (0, import_obsidian19.normalizePath)(path);
     const file = this.managedFiles.getFile(normalizedPath) ?? this.app.vault.getFileByPath(normalizedPath);
     if (!file || !this.syncService.canSyncFile(file)) {
       return;
@@ -12392,7 +12870,7 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
     this.leaveAutoSyncTimers.set(normalizedPath, timer);
   }
   async runAutoSyncForLeftWord(path) {
-    const normalizedPath = (0, import_obsidian18.normalizePath)(path);
+    const normalizedPath = (0, import_obsidian19.normalizePath)(path);
     if (!this.settings.enableAutoSyncWordOnLeave || this.getActiveWordPath() === normalizedPath) {
       return;
     }
@@ -12440,7 +12918,7 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
     }
   }
   cancelAutoSyncTimer(path) {
-    const normalizedPath = (0, import_obsidian18.normalizePath)(path);
+    const normalizedPath = (0, import_obsidian19.normalizePath)(path);
     const timer = this.leaveAutoSyncTimers.get(normalizedPath);
     if (timer === void 0) {
       return;
@@ -12466,7 +12944,7 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
   }
   async refreshReferenceUsage(referencePaths) {
     const openPaths = this.getOpenMarkdownFilePaths();
-    const paths = referencePaths ? Array.from(referencePaths).filter((path) => !openPaths.has((0, import_obsidian18.normalizePath)(path))) : void 0;
+    const paths = referencePaths ? Array.from(referencePaths).filter((path) => !openPaths.has((0, import_obsidian19.normalizePath)(path))) : void 0;
     if (paths && paths.length === 0) {
       return;
     }
@@ -12474,7 +12952,7 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
     await this.referenceIndex.refreshReferenceUsage(paths);
   }
   enqueueWordLifecycle(file, task) {
-    return this.wordLifecycleQueue.enqueue((0, import_obsidian18.normalizePath)(file.path), task);
+    return this.wordLifecycleQueue.enqueue((0, import_obsidian19.normalizePath)(file.path), task);
   }
   isStaleMissingWordFileError(file, error) {
     return this.app.vault.getAbstractFileByPath(file.path) !== file && /(?:ENOENT|no such file|not found)/i.test(toErrorMessage7(error));
@@ -12485,7 +12963,7 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
     }
     const message = toErrorMessage7(error);
     console.error(`${PLUGIN_NAME}: managed word reconciliation failed (${label}) for ${file.path}`, error);
-    new import_obsidian18.Notice(`${PLUGIN_NAME}: failed to repair properties for ${file.path}: ${message}`, 8e3);
+    new import_obsidian19.Notice(`${PLUGIN_NAME}: failed to repair properties for ${file.path}: ${message}`, 8e3);
   }
   async ensureWordManagedFrontmatterForSync(file) {
     return this.enqueueWordLifecycle(
@@ -12498,7 +12976,7 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
     const eudicUriToSet = typeof data.eudicUri === "string" && data.eudicUri.trim() ? data.eudicUri.trim() : null;
     const view = this.getOpenMarkdownViewForFile(file);
     if (view) {
-      const normalizedPath = (0, import_obsidian18.normalizePath)(file.path);
+      const normalizedPath = (0, import_obsidian19.normalizePath)(file.path);
       const currentMarkdown = view.editor.getValue();
       const nextMarkdown = setWordSyncFrontmatterInMarkdown(currentMarkdown, data);
       const nextSignature = getWordSyncSignature(nextMarkdown);
@@ -12638,8 +13116,8 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
     const openPaths = this.getOpenMarkdownFilePaths();
     const failures = [];
     await forEachIsolated(this.managedFiles.getWordFiles(), async (file) => {
-      if (!openPaths.has((0, import_obsidian18.normalizePath)(file.path))) {
-        const normalizedPath = (0, import_obsidian18.normalizePath)(file.path);
+      if (!openPaths.has((0, import_obsidian19.normalizePath)(file.path))) {
+        const normalizedPath = (0, import_obsidian19.normalizePath)(file.path);
         const reconciled = await this.ensureManagedWordProperties(file, {
           ensureEudicUri: false,
           trigger: "startup",
@@ -12652,7 +13130,7 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
       console.warn(`${PLUGIN_NAME}: skipped startup Word reconciliation for ${file.path}.`);
     }, () => this.isUnloaded);
     if (failures.length > 0 && !this.isUnloaded) {
-      new import_obsidian18.Notice(
+      new import_obsidian19.Notice(
         `${PLUGIN_NAME}: skipped ${failures.length} Word note(s) with unreadable or malformed properties during startup. First: ${failures[0]}`,
         8e3
       );
@@ -12696,7 +13174,7 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
     const openPaths = this.getOpenMarkdownFilePaths();
     const failures = [];
     await forEachIsolated(this.managedFiles.getReferenceFiles(), async (file) => {
-      if (!openPaths.has((0, import_obsidian18.normalizePath)(file.path))) {
+      if (!openPaths.has((0, import_obsidian19.normalizePath)(file.path))) {
         await this.ensureReferenceManagedFrontmatter(file);
       }
     }, (file) => {
@@ -12704,7 +13182,7 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
       console.warn(`${PLUGIN_NAME}: skipped startup Reference reconciliation for ${file.path}.`);
     }, () => this.isUnloaded);
     if (failures.length > 0 && !this.isUnloaded) {
-      new import_obsidian18.Notice(
+      new import_obsidian19.Notice(
         `${PLUGIN_NAME}: skipped ${failures.length} Reference note(s) with unreadable or malformed properties during startup. First: ${failures[0]}`,
         8e3
       );
@@ -12759,16 +13237,16 @@ var EudicSyncPlugin = class extends import_obsidian18.Plugin {
     }
   }
   suppressPath(path) {
-    const normalizedPath = (0, import_obsidian18.normalizePath)(path);
+    const normalizedPath = (0, import_obsidian19.normalizePath)(path);
     this.suppressedWrites.set(normalizedPath, {
       expiresAt: Date.now() + SUPPRESSED_WRITE_TTL_MS
     });
   }
   clearSuppression(path) {
-    this.suppressedWrites.delete((0, import_obsidian18.normalizePath)(path));
+    this.suppressedWrites.delete((0, import_obsidian19.normalizePath)(path));
   }
   consumeSuppressedWrite(path) {
-    const normalizedPath = (0, import_obsidian18.normalizePath)(path);
+    const normalizedPath = (0, import_obsidian19.normalizePath)(path);
     const entry = this.suppressedWrites.get(normalizedPath);
     if (!entry) {
       return false;
