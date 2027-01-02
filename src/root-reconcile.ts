@@ -1,7 +1,7 @@
 import { parseYaml, type App, type TFile } from "obsidian";
 import { MORPHOLOGY_BLOCK_KIND } from "./constants";
 import { findEudicBlockMatches, isClosingEudicBlockFenceLine, type EudicBlockMatch } from "./eudic-block";
-import { getConfiguredWord, getFrontmatter, getNormalizedAliases } from "./note-metadata";
+import { getConfiguredWord, getFrontmatter, getNormalizedAliases, isWordSyncExplicitlyDisabled } from "./note-metadata";
 import type { PathScope } from "./path-scope";
 import { expandManagedReferenceEmbedsInMarkdownSegments, extractReferenceMarkdownByBlockId, parseReferenceEmbedTarget, type RenderedReferenceDependency } from "./reference-embed-expander";
 import { resolveManagedReferencePath } from "./reference-links";
@@ -102,14 +102,188 @@ function readRootStructure(markdown: string): { cogId: string; words: Map<string
     if (!/^(?:family|deriv)-/.test(blockId) || !/^\s*[-*+]\s+/.test(target)) {
       throw new Error(`Expected a derivation list item at ^${blockId}.`);
     }
-    for (const term of target.trim().replace(/^[-*+]\s+/, "").split("→")) {
-      const word = term.trim().replace(/^[*_]+/, "").replace(/([\p{L}\p{M}\p{N}])[*_]+(?=\s|$)/u, "$1").match(WORD)?.[0];
-      if (!word) throw new Error(`Cannot read a word from ^${blockId}.`);
-      words.set(wordKey(word), word);
-    }
+    for (const [key, term] of chainTerms(target, blockId)) words.set(key, term.word);
   }
   if (!words.size) throw new Error("The shared Cog. contains no derivation words.");
   return { cogId, words, morphStart };
+}
+
+function chainTerms(line: string, id: string): Map<string, { word: string; text: string }> {
+  const terms = new Map<string, { word: string; text: string }>();
+  for (const member of line.trim().replace(/^[-*+]\s+/, "").replace(/\s+\^[\w-]+$/, "").split("→")) {
+    const text = member.trim();
+    const word = text.replace(/^[*_]+/, "").replace(/([\p{L}\p{M}\p{N}])[*_]+(?=\s|$)/u, "$1").match(WORD)?.[0];
+    if (!word) throw new Error(`Cannot read a word from ^${id}.`);
+    const key = wordKey(word);
+    if (terms.has(key)) throw new Error(`Duplicate word ${word} at ^${id}.`);
+    terms.set(key, { word, text });
+  }
+  return terms;
+}
+
+export function getRootReconcileWordKeys(markdown: string): string[] {
+  return [...readRootStructure(markdown).words.keys()];
+}
+
+function localTargets(markdown: string, cog: EudicBlockMatch) {
+  return [...cog.body.matchAll(EMBED)].map((match) => parseReferenceEmbedTarget(match[1]!).blockId!);
+}
+
+function rootProfile(markdown: string, cog: EudicBlockMatch) {
+  const ids = localTargets(markdown, cog).filter((id) => id.startsWith("profile-"));
+  const definition = ids.length === 1 ? extractReferenceMarkdownByBlockId(markdown, ids[0]!) : null;
+  const profile = definition?.trim().match(/^([^=\n]+)=([^\n]+)$/);
+  if (!profile) throw new Error("The Root Entry needs one anchored Profile definition.");
+  return JSON.stringify([
+    profile[1]!.split(/[,，]/).map(wordKey).sort(),
+    profile[2]!.trim().replace(/[;；]$/, "").trim().replace(/\s+/g, " "),
+  ]);
+}
+
+interface RootFamily {
+  id: string;
+  line: number;
+  heading: number;
+  variant: string;
+  terms: ReturnType<typeof chainTerms>;
+}
+
+function readFamilies(markdown: string, cog: EudicBlockMatch): RootFamily[] {
+  const lines = splitLines(markdown);
+  const eligible = standaloneLines(lines);
+  let heading = -1;
+  let variant = "";
+  const familyIds = new Set(localTargets(markdown, cog).filter((id) => /^(family|deriv)-/.test(id)));
+  const families: RootFamily[] = [];
+  for (let i = cog.closingLine + 1; i < lines.length; i += 1) {
+    if (!eligible[i]) continue;
+    const line = lines[i]!;
+    if (/^## /.test(line)) {
+      variant = line.trim();
+      heading = -1;
+    } else if (/^### /.test(line)) {
+      heading = i;
+    } else {
+      const id = line.match(/\s+\^([\w-]+)\s*$/)?.[1];
+      if (id && familyIds.has(id)) {
+        families.push({ id, line: i, heading, variant, terms: chainTerms(line, id) });
+      }
+    }
+  }
+  if (families.length !== familyIds.size) throw new Error("Root families need unique inline chain anchors.");
+  return families;
+}
+
+async function mergeCapturedRoot(
+  app: App, scope: PathScope, root: TFile, before: string, candidate: string, conflicts: string[], blocked: Set<string>,
+): Promise<string> {
+  const original = readRootStructure(before);
+  const incoming = readRootStructure(candidate);
+  const originalCog = findEudicBlockMatches(before).find((block) => block.kind === "Cog.")!;
+  const incomingCog = findEudicBlockMatches(candidate).find((block) => block.kind === "Cog.")!;
+  if (rootProfile(before, originalCog) !== rootProfile(candidate, incomingCog)) {
+    throw new Error("The captured Profile differs from the existing Root Entry.");
+  }
+  const families = readFamilies(before, originalCog);
+  const capturedFamilies = readFamilies(candidate, incomingCog);
+  const lines = splitLines(before);
+  const capturedLines = splitLines(candidate);
+  const eligible = standaloneLines(lines);
+  const existingMorph = new Map<string, EudicBlockMatch[]>();
+  const remember = (block: EudicBlockMatch) => {
+    const key = wordKey(headword(block.body));
+    const blocks = existingMorph.get(key) ?? [];
+    blocks.push(block);
+    existingMorph.set(key, blocks);
+  };
+  for (const block of morphologyBlocks(before)) if (block.openingLine > original.morphStart) remember(block);
+  let unresolved = false;
+  for (let i = original.morphStart + 1; i < lines.length; i += 1) {
+    if (!eligible[i]) continue;
+    const wiki = lines[i]!.trim().match(/^!\[\[([^\[\]]+)\]\]$/);
+    if (!wiki) continue;
+    const { linkpath, blockId } = parseReferenceEmbedTarget(wiki[1]!);
+    if (!linkpath || !blockId?.startsWith("morph-")) continue;
+    const file = app.metadataCache.getFirstLinkpathDest(linkpath, root.path)
+      ?? app.vault.getFileByPath(linkpath.endsWith(".md") ? linkpath : `${linkpath}.md`);
+    const target = file && scope.isWordPath(file.path)
+      ? extractReferenceMarkdownByBlockId(await app.vault.read(file), blockId) : null;
+    const blocks = target ? morphologyBlocks(target) : [];
+    if (blocks.length !== 1 || !file || wordKey(getConfiguredWord(getFrontmatter(app, file), file)) !== wordKey(headword(blocks[0]!.body))) {
+      conflicts.push(`Unresolved or mismatched Morph. embed · ${lines[i]!.trim()}`);
+      unresolved = true;
+    } else remember(blocks[0]!);
+  }
+  const additions = new Map<number, string[]>();
+  const newVariants = new Map<string, string[]>();
+  const addAt = (index: number, ...text: string[]) => {
+    const existing = additions.get(index) ?? [];
+    existing.push(...text);
+    additions.set(index, existing);
+  };
+  const capturedMorph = morphologyBlocks(candidate).filter((block) => block.openingLine > incoming.morphStart);
+  const parentByWord = new Map<string, RootFamily>();
+  for (const family of families) for (const key of family.terms.keys()) {
+    if (parentByWord.has(key)) blocked.add(key);
+    else parentByWord.set(key, family);
+  }
+  for (const family of capturedFamilies) {
+    const base = [...family.terms.keys()][0]!;
+    const existing = parentByWord.get(base);
+    const alias = families.find((old) => old.id === family.id);
+    if ((existing && [...existing.terms.keys()][0] !== base) || (alias && alias !== existing) ||
+        (existing?.variant && existing.variant !== family.variant) || blocked.has(base) ||
+        (!existing && (family.heading < 0 || !family.variant || extractReferenceMarkdownByBlockId(before, family.id)))) {
+      conflicts.push(`Family identity differs · ^${family.id}`);
+      for (const key of family.terms.keys()) blocked.add(key);
+      continue;
+    }
+    const terms: string[] = [];
+    const blocks: string[] = [];
+    for (const [key, term] of family.terms) {
+      const previous = existing?.terms.get(key);
+      const owners = parentByWord.get(key);
+      const oldMorph = existingMorph.get(key) ?? [];
+      const newMorph = capturedMorph.filter((block) => wordKey(headword(block.body)) === key);
+      let reason: string | undefined;
+      if (blocked.has(key) || (owners && owners !== existing)) reason = "ambiguous family";
+      else if (previous && previous.text !== term.text) reason = "different derivation entry";
+      else if (oldMorph.length > 1 || newMorph.length > 1) reason = "multiple Morph. blocks";
+      else if (oldMorph.length && newMorph.length && !await compareMorphology(app, scope, oldMorph[0]!.body, root.path, newMorph[0]!.body, root.path)) reason = "different Morph. content";
+      else if (unresolved && !oldMorph.length && newMorph.length && original.words.has(key)) reason = "an existing Morph. embed could not be resolved";
+      if (reason) {
+        conflicts.push(`${term.word} · ${reason}`);
+        blocked.add(key);
+        if (!existing && key === base) break;
+        continue;
+      }
+      if (!previous) terms.push(term.text);
+      if (!oldMorph.length && newMorph.length) blocks.push("", blockMarkdown(capturedLines, newMorph[0]!));
+    }
+    if (existing) {
+      const line = lines[existing.line]!;
+      const anchorAt = line.lastIndexOf(` ^${existing.id}`);
+      if (terms.length) lines[existing.line] = line.slice(0, anchorAt).trimEnd() + " " +
+        `→ ${terms.join("→ ")}` + line.slice(anchorAt);
+      if (blocks.length) addAt(existing.line + 1, ...blocks, "");
+    } else if (terms.length && !blocked.has(base)) {
+      const variantIndex = lines.findIndex((line, index) => index > original.morphStart && eligible[index] && line.trim() === family.variant);
+      const nextVariant = variantIndex < 0 ? -1 : lines.findIndex((line, index) => index > variantIndex && eligible[index] && /^#{1,2} /.test(line));
+      const insertAt = nextVariant < 0 ? lines.length : nextVariant;
+      const section = ["", "---", "", capturedLines[family.heading]!, "", `- ${terms.join("→ ")} ^${family.id}`, ...blocks, ""];
+      if (variantIndex < 0) {
+        const previous = newVariants.get(family.variant) ?? ["", "---", "", family.variant, ""];
+        previous.push(...section);
+        newVariants.set(family.variant, previous);
+      } else addAt(insertAt, ...section);
+      addAt(originalCog.closingLine, `![[#^${family.id}]]`);
+    }
+  }
+  for (const section of newVariants.values()) addAt(lines.length, ...section);
+  for (const [index, text] of [...additions].sort(([a], [b]) => b - a)) lines.splice(index, 0, ...text);
+  const merged = joinLines(lines, before);
+  readRootStructure(merged);
+  return merged;
 }
 
 function standaloneLines(lines: string[]): boolean[] {
@@ -276,8 +450,12 @@ export async function planRootReconcile(
   scope: PathScope,
   root: TFile,
   wordFiles: readonly TFile[],
+  options: { candidate?: string; snapshots?: ReadonlyMap<string, string>; blockedPaths?: ReadonlySet<string> } = {},
 ): Promise<RootReconcilePlan> {
-  const original = await app.vault.read(root);
+  const before = await app.vault.read(root);
+  const mergeConflicts: string[] = [];
+  const blocked = new Set<string>();
+  const original = options.candidate ? await mergeCapturedRoot(app, scope, root, before, options.candidate, mergeConflicts, blocked) : before;
   const properties = original.match(/^\uFEFF?---[^\S\r\n]*\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
   const frontmatter = properties ? parseYaml(properties[1]!) : {};
   if (!scope.isReferencePath(root.path) || getReferenceType(frontmatter ?? {}) !== "root") {
@@ -306,14 +484,15 @@ export async function planRootReconcile(
   }
 
   const result: RootReconcilePlan = {
-    root: noteChange(root, original), words: [], addedCog: 0, migratedMorph: 0,
-    reusedMorph: 0, deduplicatedCog: 0, pending: [], conflicts: [],
+    root: noteChange(root, before, original), words: [], addedCog: 0, migratedMorph: 0,
+    reusedMorph: 0, deduplicatedCog: 0, pending: [], conflicts: mergeConflicts,
   };
   const noteReads = new Map<TFile, Promise<string>>();
   const read = (file: TFile): Promise<string> => {
     let snapshot = noteReads.get(file);
     if (!snapshot) {
-      snapshot = app.vault.read(file);
+      const planned = options.snapshots?.get(file.path);
+      snapshot = planned === undefined ? app.vault.read(file) : Promise.resolve(planned);
       noteReads.set(file, snapshot);
     }
     return snapshot;
@@ -338,6 +517,7 @@ export async function planRootReconcile(
 
   const replacements: Array<{ block: EudicBlockMatch; text: string }> = [];
   for (const [key, word] of words) {
+    if (blocked.has(key)) continue;
     const candidates = identities.get(key);
     const file = candidates?.values().next().value;
     if (!file && !aliases.has(key)) {
@@ -346,6 +526,14 @@ export async function planRootReconcile(
     }
     if (!file || candidates!.size !== 1) {
       result.conflicts.push(`${word} · Ambiguous or alias-only Word Entry`);
+      continue;
+    }
+    if (options.blockedPaths?.has(file.path)) {
+      result.conflicts.push(`${file.path} · incompatible Morph. proposals from multiple Root Entries`);
+      continue;
+    }
+    if (isWordSyncExplicitlyDisabled(app, file)) {
+      result.conflicts.push(`${file.path} · Word Entry is disabled`);
       continue;
     }
     const sources = rootMorphology.get(key) ?? [];
@@ -397,24 +585,69 @@ export async function planRootReconcile(
   return result;
 }
 
+export async function planRootReconcileBatch(
+  app: App, scope: PathScope, roots: readonly TFile[], wordFiles: readonly TFile[],
+): Promise<{ plans: RootReconcilePlan[]; errors: string[] }> {
+  const proposed = new Map<string, Set<string>>();
+  const valid: TFile[] = [];
+  const errors: string[] = [];
+  for (const root of roots) {
+    try {
+      const plan = await planRootReconcile(app, scope, root, wordFiles);
+      valid.push(root);
+      for (const note of plan.words) {
+        const body = morphologyBlocks(note.after)[0]?.body;
+        if (!body || body === morphologyBlocks(note.before)[0]?.body) continue;
+        const entries = proposed.get(note.path) ?? new Set<string>();
+        entries.add(body);
+        proposed.set(note.path, entries);
+      }
+    } catch (error) {
+      errors.push(`Skipped · ${root.path} · ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+  const blockedPaths = new Set([...proposed].filter(([, entries]) => entries.size > 1).map(([path]) => path));
+  const snapshots = new Map<string, string>();
+  const plans: RootReconcilePlan[] = [];
+  for (const root of valid) {
+    try {
+      const plan = await planRootReconcile(app, scope, root, wordFiles, { snapshots, blockedPaths });
+      for (const note of plan.words) snapshots.set(note.path, note.after);
+      plans.push(plan);
+    } catch (error) {
+      errors.push(`Skipped · ${root.path} · ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+  return { plans, errors };
+}
+
 export async function applyRootReconcile(plan: RootReconcilePlan, io: ReconcileIO): Promise<RootReconcileResult> {
+  return applyRootReconcileChanges(plan.words, [plan.root], io);
+}
+
+export async function applyRootReconcileChanges(
+  words: readonly NoteChange[], roots: readonly NoteChange[], io: ReconcileIO,
+): Promise<RootReconcileResult> {
   const changed: NoteChange[] = [];
   try {
-    const targets = [...plan.words, plan.root];
+    const targets = [...words, ...roots];
     if (!targets.some((note) => note.before !== note.after)) return { changed };
     for (const note of targets) await io.assertCurrent(note, note.before);
 
-    for (const note of plan.words) {
+    for (const note of words) {
       if (note.before === note.after) continue;
       await io.write(note);
       changed.push(note);
     }
 
     // Verify word targets, including reused blocks, before replacing any source text.
-    if (plan.root.before !== plan.root.after) {
-      for (const note of plan.words) await io.assertCurrent(note, note.after);
-      await io.write(plan.root);
-      changed.push(plan.root);
+    const changedRoots = roots.filter((note) => note.before !== note.after);
+    if (changedRoots.length) {
+      for (const note of words) await io.assertCurrent(note, note.after);
+      for (const root of changedRoots) {
+        await io.write(root);
+        changed.push(root);
+      }
     }
     return { changed };
   } catch (error) {

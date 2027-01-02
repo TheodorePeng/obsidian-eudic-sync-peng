@@ -2,6 +2,7 @@ import {
   MarkdownRenderChild,
   MarkdownRenderer,
   MarkdownView,
+  Modal,
   Notice,
   Plugin,
   TAbstractFile,
@@ -40,7 +41,7 @@ import { formatBoldMarkersInMarkdown } from "./markdown-bold-markers";
 import { waitForCachedFrontmatterString } from "./frontmatter-cache-settle";
 import { ManagedFileRegistry } from "./managed-file-registry";
 import { ManagedIndexCoordinator, type ManagedIndexDiagnostics } from "./managed-index-coordinator";
-import { getFrontmatter, readNullableString } from "./note-metadata";
+import { getConfiguredWord, getFrontmatter, isWordSyncExplicitlyDisabled, readNullableString } from "./note-metadata";
 import type { RenderedReferenceDependency } from "./reference-embed-expander";
 import { transformEudicBlockForRender } from "./html-renderer";
 import { prepareWordOutputMarkdown } from "./word-output";
@@ -48,7 +49,9 @@ import { PathScope } from "./path-scope";
 import { PerformanceMonitor } from "./performance-monitor";
 import { ReferenceGraphService } from "./reference-index-service";
 import { resolveManagedReferencePaths } from "./reference-links";
-import { applyRootReconcile, planRootReconcile } from "./root-reconcile";
+import { applyRootReconcileChanges, planRootReconcile, planRootReconcileBatch, type RootReconcilePlan } from "./root-reconcile";
+import { RootOpportunityIndex } from "./root-opportunity-index";
+import { readRootPreviewRequest } from "./root-preview-request";
 import { ensureReferenceProperties, getReferenceType, needsReferenceTypeBackfill, prependReferenceFrontmatter } from "./reference-properties";
 import { getReferenceSyncCompletionNotice, selectReferenceSyncTargets } from "./reference-sync";
 import { SemanticBlockAutomationResolver } from "./semantic-block-automation-resolver";
@@ -299,6 +302,12 @@ export default class EudicSyncPlugin extends Plugin {
     referenceIndex: this.referenceIndex,
     getSettings: () => this.settings,
   });
+  private readonly rootOpportunities = new RootOpportunityIndex();
+  private readonly rootIndexUpdates = new Set<TFile>();
+  private readonly newRootWords = new Map<TFile, number>();
+  private rootIndexTimer: number | undefined;
+  private rootIndexFlush: Promise<void> | undefined;
+  private rootDetectionReady = false;
   private readonly suppressedWrites = new Map<string, SuppressedWriteEntry>();
   private readonly inFlightDeletePaths = new Set<string>();
   private typedDeleteInFlight = false;
@@ -453,6 +462,11 @@ export default class EudicSyncPlugin extends Plugin {
     this.registerMarkdownProcessors();
     this.uiController.initialize(this.addStatusBarItem());
     this.commandController.registerCommands();
+    this.addCommand({
+      id: "reconcile-all-root-entries",
+      name: "Reconcile All Root Entries",
+      callback: () => this.openAllRootEntries(),
+    });
     this.registerWorkspaceEvents();
     this.commandController.registerFileMenuAction();
     this.registerProtocolHandler();
@@ -468,6 +482,8 @@ export default class EudicSyncPlugin extends Plugin {
 
   onunload(): void {
     this.isUnloaded = true;
+    window.clearTimeout(this.rootIndexTimer);
+    this.rootDetectionReady = false;
     this.activeBatchAbortController?.abort();
     this.activeBatchAbortController = null;
     this.managedIndexCoordinator.cancel();
@@ -499,6 +515,7 @@ export default class EudicSyncPlugin extends Plugin {
     }
     if (impact.rebuildManagedIndex) {
       await this.managedIndexCoordinator.rebuild("settings-scope-change");
+      this.queueInitialRootIndex();
     }
     if (impact.refreshStudylistSnapshots) {
       this.studylistService.captureAllLocalSnapshots();
@@ -630,7 +647,7 @@ export default class EudicSyncPlugin extends Plugin {
 
   private registerProtocolHandler(): void {
     this.registerObsidianProtocolHandler(EUDIC_PROTOCOL_ACTION, (params: ObsidianProtocolData) => {
-      void this.handleManagedObsidianProtocol(params);
+      void this.handleManagedObsidianProtocol(params).catch((error) => new Notice(`${PLUGIN_NAME}: ${toErrorMessage(error)}`));
     });
   }
 
@@ -675,6 +692,8 @@ export default class EudicSyncPlugin extends Plugin {
       return;
     }
     this.captureStartupKnownPaths();
+    this.rootDetectionReady = true;
+    this.queueInitialRootIndex();
     this.lastActiveWordPath = this.getActiveWordPath();
     const activeFile = this.getActiveMarkdownFile();
     if (activeFile && this.pathScope.isWordPath(activeFile.path)) {
@@ -1016,6 +1035,22 @@ export default class EudicSyncPlugin extends Plugin {
   }
 
   private async handleManagedObsidianProtocol(params: ObsidianProtocolData): Promise<void> {
+    if (params.op === "preview-root") {
+      const request = await readRootPreviewRequest(this.app, params);
+      if (!this.pathScope.isReferencePath(request.relative)) throw new Error("Root Entry is outside the Reference folder.");
+      const deadline = Date.now() + 8000;
+      let file: TFile | null = null;
+      while (!this.isUnloaded && Date.now() < deadline) {
+        if (this.app.workspace.layoutReady) file = this.app.vault.getFileByPath(request.relative);
+        if (file) break;
+        await new Promise((resolve) => window.setTimeout(resolve, 100));
+      }
+      if (!file || this.isUnloaded) throw new Error(`Open the Root Entry manually · ${request.relative}`);
+      const leaf = this.app.workspace.getMostRecentLeaf() ?? this.app.workspace.getLeaf(false);
+      await leaf.openFile(file);
+      await this.reconcileRootEntries([file], request.candidate, request.acknowledge);
+      return;
+    }
     this.managedFiles.rebuild();
     const resolved = resolveManagedFileFromProtocol(this.app, this.pathScope, params, (kind) =>
       kind === "word" ? this.managedFiles.getWordFiles() : this.managedFiles.getReferenceFiles(),
@@ -1045,6 +1080,7 @@ export default class EudicSyncPlugin extends Plugin {
     }
 
     this.managedFiles.update(file);
+    if (this.pathScope.isReferencePath(file.path)) this.queueRootIndexUpdate(file);
 
     if (this.consumeSuppressedWrite(file.path)) {
       this.refreshUi();
@@ -1113,12 +1149,14 @@ export default class EudicSyncPlugin extends Plugin {
     }
 
     if (this.pathScope.isWordPath(file.path)) {
+      if (this.newRootWords.has(file)) this.scheduleRootOpportunityCheck();
       this.releaseWordStatusOverridesIfMetadataCaughtUp(file);
       this.refreshUi();
       return;
     }
 
     if (this.pathScope.isReferencePath(file.path)) {
+      this.queueRootIndexUpdate(file);
       this.refreshUi();
     }
   }
@@ -1157,6 +1195,7 @@ export default class EudicSyncPlugin extends Plugin {
     }
 
     if (this.pathScope.isWordPath(file.path)) {
+      this.queueNewRootWord(file);
       this.syncService.invalidateWordRenderCache(file.path);
       const ensured = await this.ensureManagedWordProperties(file, { trigger: "create" });
 
@@ -1178,6 +1217,7 @@ export default class EudicSyncPlugin extends Plugin {
     }
 
     if (this.pathScope.isReferencePath(file.path)) {
+      this.queueRootIndexUpdate(file);
       await this.managedIndexCoordinator.ensureReady();
       await this.ensureReferenceManagedFrontmatter(file);
       const lookup = await this.referenceIndex.findWordsReferencingWithFallback(file.path);
@@ -1194,6 +1234,7 @@ export default class EudicSyncPlugin extends Plugin {
 
   private async handleDeleteInternal(normalizedPath: string): Promise<void> {
     this.managedFiles.remove(normalizedPath);
+    this.rootOpportunities.remove(normalizedPath);
     this.startupKnownPaths.delete(normalizedPath);
     this.cancelAutoSyncTimer(normalizedPath);
     this.studylistService.removeWord(normalizedPath);
@@ -1232,6 +1273,12 @@ export default class EudicSyncPlugin extends Plugin {
     const normalizedOldPath = normalizePath(oldPath);
     const normalizedNewPath = normalizePath(file.path);
     this.managedFiles.rename(file, normalizedOldPath);
+    if (isMarkdownFile(file)) {
+      this.rootOpportunities.remove(normalizedOldPath, file);
+      if (this.pathScope.isReferencePath(file.path)) this.queueRootIndexUpdate(file);
+      if (this.pathScope.isWordPath(file.path) &&
+          (!this.pathScope.isWordPath(normalizedOldPath) || this.newRootWords.has(file))) this.queueNewRootWord(file);
+    }
     this.startupKnownPaths.delete(normalizedOldPath);
     this.startupKnownPaths.delete(normalizedNewPath);
 
@@ -1979,34 +2026,180 @@ export default class EudicSyncPlugin extends Plugin {
     new Notice(summary, 8000);
   }
 
+  private queueInitialRootIndex(): void {
+    this.rootOpportunities.clear();
+    for (const file of this.getManagedRootEntries()) this.rootIndexUpdates.add(file);
+    this.scheduleRootOpportunityCheck();
+  }
+
+  private queueRootIndexUpdate(file: TFile): void {
+    this.rootIndexUpdates.add(file);
+    this.scheduleRootOpportunityCheck();
+  }
+
+  private queueNewRootWord(file: TFile): void {
+    if (this.rootDetectionReady && this.settings.notifyNewWordRootMatches) {
+      this.newRootWords.set(file, Date.now());
+      this.scheduleRootOpportunityCheck();
+    }
+  }
+
+  private scheduleRootOpportunityCheck(delay = 1000): void {
+    if (!this.rootDetectionReady || this.isUnloaded) return;
+    window.clearTimeout(this.rootIndexTimer);
+    this.rootIndexTimer = window.setTimeout(() => {
+      if (this.rootIndexFlush) {
+        this.scheduleRootOpportunityCheck();
+        return;
+      }
+      this.rootIndexFlush = this.flushRootOpportunities().catch((error) => console.warn(PLUGIN_NAME, error))
+        .finally(() => { this.rootIndexFlush = undefined; });
+    }, delay);
+  }
+
+  private async flushRootOpportunities(): Promise<void> {
+    while (this.rootIndexUpdates.size && !this.isUnloaded) {
+      const updates = [...this.rootIndexUpdates];
+      this.rootIndexUpdates.clear();
+      for (const file of updates) {
+        if (this.app.vault.getFileByPath(file.path) !== file || !this.pathScope.isReferencePath(file.path) ||
+            getReferenceType(getFrontmatter(this.app, file)) !== "root") {
+          this.rootOpportunities.remove(file.path);
+          continue;
+        }
+        try {
+          const markdown = await this.app.vault.cachedRead(file);
+          if (this.app.vault.getFileByPath(file.path) === file) this.rootOpportunities.update(file, markdown);
+        } catch {
+          this.rootOpportunities.remove(file.path);
+        }
+      }
+    }
+    const matched = new Set<TFile>();
+    let words = 0;
+    let retry = false;
+    for (const [file, queuedAt] of this.newRootWords) {
+      if (this.isUnloaded || !this.settings.notifyNewWordRootMatches ||
+          this.app.vault.getFileByPath(file.path) !== file || !this.pathScope.isWordPath(file.path) ||
+          isWordSyncExplicitlyDisabled(this.app, file)) {
+        this.newRootWords.delete(file);
+        continue;
+      }
+      const key = getConfiguredWord(getFrontmatter(this.app, file), file);
+      const found = this.rootOpportunities.find(key);
+      if (found.length) {
+        for (const root of found) matched.add(root);
+        words += 1;
+      } else if (Date.now() - queuedAt < 15000) {
+        retry = true;
+        continue;
+      }
+      this.newRootWords.delete(file);
+    }
+    if (retry) this.scheduleRootOpportunityCheck(2000);
+    if (!matched.size || this.isUnloaded) return;
+    const fragment = document.createDocumentFragment();
+    fragment.appendText(`${PLUGIN_NAME}: ${words} new Word Entry(s) match ${matched.size} Root Entry(s). `);
+    const button = fragment.createEl("button", { text: "Review matches" });
+    const notice = new Notice(fragment, 12000);
+    button.onclick = () => {
+      notice.hide();
+      this.chooseRootEntries([...matched].filter((root) => this.app.vault.getFileByPath(root.path) === root));
+    };
+  }
+
+  private openAllRootEntries(): void {
+    this.managedFiles.rebuild();
+    this.queueInitialRootIndex();
+    this.chooseRootEntries(this.getManagedRootEntries());
+  }
+
+  private getManagedRootEntries(): TFile[] {
+    return this.managedFiles.getReferenceFiles().filter((file) => getReferenceType(getFrontmatter(this.app, file)) === "root");
+  }
+
+  private chooseRootEntries(files: readonly TFile[]): void {
+    if (!files.length) {
+      new Notice(`${PLUGIN_NAME}: No managed Root Entries found.`);
+      return;
+    }
+    if (this.reconcilingRootEntry) return;
+    const modal = new Modal(this.app);
+    const selected = new Set(files);
+    modal.setTitle("Choose Root Entries to preview");
+    const controls = modal.contentEl.createDiv();
+    const toggleAll = controls.createEl("button", { text: "Clear selection" });
+    const preview = controls.createEl("button", { text: "Preview selected" });
+    const inputs: HTMLInputElement[] = [];
+    const list = modal.contentEl.createDiv();
+    for (const file of files) {
+      const row = list.createEl("label");
+      row.style.display = "block";
+      const input = row.createEl("input", { type: "checkbox" });
+      input.checked = true;
+      inputs.push(input);
+      row.appendText(file.path);
+      input.onchange = () => {
+        if (input.checked) selected.add(file); else selected.delete(file);
+        preview.disabled = !selected.size;
+        toggleAll.setText(selected.size ? "Clear selection" : "Select all");
+      };
+    }
+    toggleAll.onclick = () => {
+      const checked = !selected.size;
+      for (const [index, input] of inputs.entries()) {
+        input.checked = checked;
+        input.onchange?.(new Event("change"));
+      }
+    };
+    preview.onclick = () => {
+      modal.close();
+      void this.reconcileRootEntries([...selected]);
+    };
+    modal.open();
+  }
+
   private async reconcileRootEntry(file: TFile): Promise<void> {
+    await this.reconcileRootEntries([file]);
+  }
+
+  private async reconcileRootEntries(
+    roots: readonly TFile[], candidate?: string, acknowledge?: () => Promise<void>,
+  ): Promise<void> {
     if (this.reconcilingRootEntry) {
       new Notice(`${PLUGIN_NAME}: a Root Entry preview or update is already open.`);
       return;
     }
     this.reconcilingRootEntry = true;
-
+    type Change = RootReconcilePlan["root"];
+    const changed: Change[] = [];
     try {
-      const plan = await planRootReconcile(
-        this.app, this.pathScope, file, this.app.vault.getMarkdownFiles().filter((note) => this.pathScope.isWordPath(note.path)),
-      );
-      const changedWords = plan.words.filter((note) => note.before !== note.after);
-      const changes = changedWords.length + Number(plan.root.before !== plan.root.after);
-      const lines = [
-        `${changes} file(s) to update, ${plan.addedCog} shared Cog. link(s) to add, ${plan.deduplicatedCog} duplicate(s) to remove.`,
-        `${plan.migratedMorph} Morph. block(s) to move and ${plan.reusedMorph} to reuse.`,
-        ...(plan.pending.length ? [`Kept in source or missing Word Entry · ${plan.pending.join(", ")}`] : []),
-        ...plan.conflicts.map((conflict) => `Skipped · ${conflict}`),
-      ];
-      if (!changes && !plan.pending.length && !plan.conflicts.length) {
-        new Notice(`${PLUGIN_NAME}: Root Entry is already reconciled.`);
-        return;
+      const wordFiles = this.managedFiles.getWordFiles();
+      const wordChanges = new Map<string, Change>();
+      const rootChanges: Change[] = [];
+      const rootPaths = new Set(roots.map((file) => file.path));
+      const batch = roots.length > 1
+        ? await planRootReconcileBatch(this.app, this.pathScope, roots, wordFiles)
+        : { plans: [await planRootReconcile(this.app, this.pathScope, roots[0]!, wordFiles, { candidate })], errors: [] };
+      const lines = [...batch.errors];
+      for (const plan of batch.plans) {
+        rootChanges.push(plan.root);
+        for (const note of plan.words) {
+          const previous = wordChanges.get(note.path);
+          wordChanges.set(note.path, { ...note, before: previous?.before ?? note.before });
+        }
+        lines.push(`${plan.root.file.basename} · ${plan.addedCog} Cog. links to add, ${plan.deduplicatedCog} duplicates to remove, ${plan.migratedMorph} Morph. blocks to move, ${plan.reusedMorph} to reuse.`);
+        if (plan.pending.length) lines.push(`Kept in source or missing Word Entry · ${plan.pending.join(", ")}`);
+        lines.push(...plan.conflicts.map((conflict) => `Skipped · ${conflict}`));
       }
-      const confirmed = await confirmEudicAction(
-        this.app, `Reconcile ${file.basename}`, lines, changes ? "Apply changes" : "Done",
+      const edits = [...wordChanges.values(), ...rootChanges].filter((note) => note.before !== note.after);
+      const changes = edits.length;
+      const confirmation = confirmEudicAction(
+        this.app, roots.length === 1 ? `Reconcile ${roots[0]!.basename}` : "Reconcile Root Entries",
+        [`${changes} file(s) to update.`, ...lines], changes ? "Apply changes" : "Done",
         (container) => {
-          for (const note of [...changedWords, plan.root].filter((candidate) => candidate.before !== candidate.after)) {
-            const details = container.createEl("details");
+          for (const note of edits) {
+          const details = container.createEl("details");
             details.createEl("summary", { text: note.path });
             const before = note.before.split(/\r?\n/);
             const after = note.after.split(/\r?\n/);
@@ -2026,12 +2219,12 @@ export default class EudicSyncPlugin extends Plugin {
           }
         },
       );
-      if (!confirmed || !changes) return;
+      if (acknowledge) await acknowledge().catch((error) => console.warn(PLUGIN_NAME, error));
+      if (!await confirmation || !changes) return;
 
       const assertAvailable = (target: TFile, path: string, before: string, after = before): void => {
         if (this.isUnloaded || this.app.vault.getFileByPath(path) !== target ||
-            (target !== file && !this.pathScope.isWordPath(path)) ||
-            (target === file && !this.pathScope.isReferencePath(path))) {
+            (!this.pathScope.isWordPath(path) && !this.pathScope.isReferencePath(path))) {
           throw new Error(`File or managed folder changed. Run the preview again · ${path}`);
         }
         if (this.isSyncInFlight(target)) {
@@ -2049,12 +2242,19 @@ export default class EudicSyncPlugin extends Plugin {
         }
       };
 
-      const result = await applyRootReconcile(plan, {
-        assertCurrent: async (note, expected) => {
-          const disk = await this.app.vault.read(note.file);
-          assertAvailable(note.file, note.path, note.before, expected);
-          if (disk !== expected) throw new Error(`The file changed. Run the preview again · ${note.path}`);
-        },
+
+      const assertCurrent = async (note: Change, expected: string) => {
+        const disk = await this.app.vault.read(note.file);
+        assertAvailable(note.file, note.path, note.before, expected);
+        if (disk !== expected) throw new Error(`The file changed. Run the preview again · ${note.path}`);
+      };
+      for (const note of [...wordChanges.values(), ...rootChanges]) await assertCurrent(note, note.before);
+      if (!this.manifest.dir) throw new Error("Plugin data directory is unavailable for the recovery copy.");
+      const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+      const recovery = `${this.manifest.dir}/root-reconcile-${stamp}.json`;
+      await this.app.vault.adapter.write(recovery, JSON.stringify(edits.map(({ path, before, after }) => ({ path, before, after }))));
+      const result = await applyRootReconcileChanges([...wordChanges.values()], rootChanges, {
+        assertCurrent,
         write: async (note) => {
           let suppressed = false;
           try {
@@ -2071,10 +2271,14 @@ export default class EudicSyncPlugin extends Plugin {
           }
         },
       });
+      changed.push(...result.changed);
+      const applyError = result.error;
+
       const maintenanceErrors: string[] = [];
-      for (const note of result.changed) {
+      for (const note of changed) {
         try {
-          if (note.file === file) {
+          if (rootPaths.has(note.path)) {
+            this.queueRootIndexUpdate(note.file);
             this.invalidateSemanticReferenceCaches([note.path]);
             continue;
           }
@@ -2091,8 +2295,9 @@ export default class EudicSyncPlugin extends Plugin {
         }
       }
       this.refreshUi();
-      new Notice(`${PLUGIN_NAME}: updated ${result.changed.length} of ${changes} file(s).` +
-        (result.error ? ` ${result.error}` : "") +
+      const remaining = edits.slice(changed.length).map((note) => note.path);
+      new Notice(`${PLUGIN_NAME}: updated ${changed.length} of ${changes} file(s).` +
+        (applyError ? ` ${applyError} · Remaining: ${remaining.join(", ")} · Recovery: ${recovery}` : "") +
         (maintenanceErrors.length ? ` Index or status refresh incomplete · ${maintenanceErrors.join(" · ")}` : ""), 12000);
     } catch (error) {
       new Notice(`${PLUGIN_NAME}: ${toErrorMessage(error)}`);

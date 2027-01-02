@@ -443,6 +443,13 @@ export class EudicSyncSettingTab extends PluginSettingTab {
       });
 
     new Setting(syncOutputSection)
+      .setName("Suggest Root Entry reconciliation for new words")
+      .setDesc("Show a preview shortcut when new Word Entries match existing roots.")
+      .addToggle((toggle) => toggle.setValue(settings.notifyNewWordRootMatches).onChange(async (value) => {
+        await this.plugin.updateSettings({ notifyNewWordRootMatches: value });
+      }));
+
+    new Setting(syncOutputSection)
       .setName("Auto-sync when leaving word")
       .setDesc("When enabled, leaving a dirty word note schedules an automatic sync for that word.")
       .addToggle((toggle) => {

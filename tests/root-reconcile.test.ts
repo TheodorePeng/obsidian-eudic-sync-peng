@@ -143,3 +143,47 @@ assert.match(equivalent.words.find((note) => note.path === aPath)!.after, /Root:
 assert.match(equivalent.root.after, /!\[\[Vocabulary\/Words\/a#\^morph-a\]\]/);
 data.set(aPath, literalA.replace("Mnemonic: kept", "Mnemonic: different") + "\n\n^morph-a\n");
 assert.match((await preview()).conflicts.join("\n"), /different or ambiguous Morph/);
+
+// Capture merge plans use disk snapshots and preserve previous anchors.
+const mergeSource = source.replace("Test ^profile-test", "-test- = Test； ^profile-test");
+const mergeRoot = add("Vocabulary/References/Roots/merge-test.md", mergeSource, { type: "root" });
+const d = add("Vocabulary/Words/d.md", "Existing note for d.\n");
+let capture = mergeSource.replace("→ c n. C；", "→ c n. C；→ d n. D；") +
+  "\n" + block("Morph.", "d\nRoot: -test-") + "\n";
+const merged = await planRootReconcile(app, scope, mergeRoot, [a, b, d], { candidate: capture });
+assert.equal(data.get(mergeRoot.path), mergeSource);
+assert.equal(merged.root.before, mergeSource);
+assert.match(merged.root.after, /→ d n\. D；/);
+assert.match(merged.root.after, /!\[\[Vocabulary\/Words\/d#\^morph-d\]\]/);
+assert.equal(merged.words.find((word) => word.file === d)?.before, "Existing note for d.\n");
+await applyRootReconcile(merged, io);
+const mergedAgain = await planRootReconcile(app, scope, mergeRoot, [a, b, d], { candidate: capture });
+assert.equal(mergedAgain.root.before, mergedAgain.root.after);
+assert.ok(mergedAgain.words.every((note) => note.before === note.after));
+
+capture = capture.replace("b n. B；", "b n. Changed；").replace("d n. D；", "d n. D；→ e n. E；");
+const mixed = await planRootReconcile(app, scope, mergeRoot, [a, b, d], { candidate: capture });
+assert.ok(mixed.conflicts.some((line) => line.includes("b · different derivation entry")));
+assert.match(mixed.root.after, /b n\. B；/);
+assert.match(mixed.root.after, /e n\. E；/);
+assert.ok(mixed.pending.includes("e"));
+
+const { planRootReconcileBatch } = await import("../src/root-reconcile");
+const batch1 = add("Vocabulary/References/Roots/batch-1.md", source, { type: "root" });
+const batch2 = add("Vocabulary/References/Roots/batch-2.md",
+  source.replaceAll("cog-test", "cog-other").replace("c\nRoot: -test-", "c\nRoot: -other-"),
+  { type: "root" });
+const cWord = add("Vocabulary/Words/c.md", "Word without Morph.\n");
+const competing = await planRootReconcileBatch(app, scope, [batch1, batch2], [cWord]);
+assert.equal(competing.plans.length, 2);
+assert.ok(competing.plans.every((plan) => plan.root.before === plan.root.after &&
+  plan.conflicts.some((message) => message.includes("incompatible Morph."))));
+
+const { RootOpportunityIndex } = await import("../src/root-opportunity-index");
+const opportunityIndex = new RootOpportunityIndex();
+opportunityIndex.update(batch1, source);
+opportunityIndex.update(batch2, source);
+assert.deepEqual(opportunityIndex.find(" C "), [batch1, batch2]);
+opportunityIndex.remove(batch1.path);
+opportunityIndex.update(batch2, "Invalid Root Entry");
+assert.deepEqual(opportunityIndex.find("c"), []);

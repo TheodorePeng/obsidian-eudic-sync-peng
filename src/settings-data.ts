@@ -327,6 +327,7 @@ export function migrateLoadedSettings(rawData: unknown): SettingsLoadResult {
 
   const settings: EudicSyncSettings = {
     wordFolder: normalizedWordFolder,
+    notifyNewWordRootMatches: readBoolean(raw.notifyNewWordRootMatches, DEFAULT_SETTINGS.notifyNewWordRootMatches),
     referenceFolder: normalizedReferenceFolder,
     authorizationToken: readString(raw.authorizationToken) ?? DEFAULT_SETTINGS.authorizationToken,
     studylistCache,

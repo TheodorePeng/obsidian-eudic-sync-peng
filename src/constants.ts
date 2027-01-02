@@ -58,6 +58,7 @@ export const DEFAULT_SETTINGS: EudicSyncSettings = {
   semanticBlockKindPresets: [...DEFAULT_SEMANTIC_BLOCK_KIND_PRESETS],
   enableAutoExtractPendingReferencesOnSave: false,
   enableAutoSyncWordOnLeave: false,
+  notifyNewWordRootMatches: true,
   referenceMetadataWriteMode: "auto",
   enableHeaderSyncButton: true,
   enableStatusBarSyncButton: true,

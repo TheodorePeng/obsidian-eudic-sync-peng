@@ -44,6 +44,7 @@ export interface EudicSyncSettings {
   semanticBlockKindPresets: string[];
   enableAutoExtractPendingReferencesOnSave: boolean;
   enableAutoSyncWordOnLeave: boolean;
+  notifyNewWordRootMatches: boolean;
   referenceMetadataWriteMode: ReferenceMetadataWriteMode;
   enableHeaderSyncButton: boolean;
   enableStatusBarSyncButton: boolean;
